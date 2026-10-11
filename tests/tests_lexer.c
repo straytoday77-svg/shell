@@ -1,0 +1,110 @@
+
+// Простые тесты лексера.
+
+// Лексемы превращаются в строку:
+// "ls | wc" даёт "[ls]|[wc]" - эту строку сравниваем с ожидаемой.
+
+#include <stdio.h>
+#include <string.h>
+
+#include "lexer.h"
+
+static int failed = 0;
+
+static void tokens_to_string(const token *head, char *buf) {
+    const token *t;
+
+    buf[0] = '\0';
+    for (t = head; t != NULL; t = t->next) {
+        if (t->type == TOK_WORD) {
+            strcat(buf, "[");
+            strcat(buf, t->text);
+            strcat(buf, "]");
+        } else if (t->type == TOK_NEWLINE) {
+            strcat(buf, "NL");
+        } else {
+            strcat(buf, t->text);
+        }
+    }
+}
+
+// Строка input должна разобраться в expected
+static void check(const char *input, const char *expected) {
+    token *tokens;
+    char buf[500];
+    lex_status status = lexer_run(input, &tokens);
+
+    if (status != LEX_OK) {
+        printf("ОШИБКА: [%s] дало ошибку\n", input);
+        failed++;
+        return;
+    }
+    tokens_to_string(tokens, buf);
+    if (strcmp(buf, expected) != 0) {
+        printf("ОШИБКА: [%s]\n  ожидали:    %s\n  получили: %s\n", input, expected, buf);
+        failed++;
+    }
+    tokens_free(tokens);
+}
+
+// Строка input должна дать ошибку expected
+static void check_error(const char *input, lex_status expected) {
+    token *tokens;
+    lex_status status = lexer_run(input, &tokens);
+
+    if (status != expected) {
+        printf("ОШИБКА: [%s] должна давать ошибку %d, а дала %d\n",
+               input, expected, status);
+        failed++;
+    }
+}
+
+int main(void) {
+    // слова и операторы
+    check("", "");
+    check("echo hello   world", "[echo][hello][world]");
+    check("a|b", "[a]|[b]");
+    check("a && b || c", "[a]&&[b]||[c]");
+    check("a;b&c", "[a];[b]&[c]");
+    check("(ls) >out", "([ls])>[out]");
+    check("cat <in >>log", "[cat]<[in]>>[log]");
+    check("a &&& b", "[a]&&&[b]");
+    check("a\nb", "[a]NL[b]");
+
+    // кавычки
+    check("echo 'a  b'", "[echo][a  b]");
+    check("echo '\\n'", "[echo][\\n]");
+    check("echo \"a|b\"", "[echo][a|b]");
+    check("echo \"a\\tb\"", "[echo][a\\tb]");
+    check("echo \"a\\\"b\"", "[echo][a\"b]");
+    check("a\"b c\"d", "[ab cd]");
+    check("echo ''", "[echo][]");
+
+    // обратная косая черта
+    check("a\\ b", "[a b]");
+    check("a\\|b", "[a|b]");
+    check("echo a \\\nb", "[echo][a][b]");
+
+    // комментарии
+    check("echo hi # comment", "[echo][hi]");
+    check("echo a#b", "[echo][a#b]");
+
+    // строка не дописана
+    check_error("echo 'abc", LEX_INCOMPLETE);
+    check_error("echo \"abc", LEX_INCOMPLETE);
+    check_error("echo a \\\n", LEX_INCOMPLETE);
+
+    // конструкции, которых нет
+    check_error("echo hi 2>file", LEX_UNSUPPORTED);
+    check_error("cat <<EOF", LEX_UNSUPPORTED);
+    check_error("cmd &> file", LEX_UNSUPPORTED);
+    check("echo 2 >file", "[echo][2]>[file]");
+    check("echo \"2\">file", "[echo][2]>[file]");
+
+    if (failed == 0) {
+        printf("Все тесты прошли\n");
+    } else {
+        printf("Не прошло тестов: %d\n", failed);
+    }
+    return failed;
+}
