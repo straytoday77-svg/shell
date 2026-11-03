@@ -1,6 +1,6 @@
 # Makefile проекта
 #
-# make         - собрать lex_demo
+# make         - собрать main
 # make debug   - то же, но с -g и санитайзерами
 # make test    - собрать и запустить тесты лексера
 # make clean   - удалить собранные файлы
@@ -10,24 +10,24 @@ CC = gcc
 CFLAGS = -std=c2x -Wall -Wextra -D_POSIX_C_SOURCE=200809L -Isrc
 DEBUG_FLAGS = -g -fsanitize=address,undefined
 
-LEXER_SRC = src/lexer.c src/lexer.h
+LEXER_SRC = src/token.h src/token.c src/lexer.c src/lexer.h
 
-all: lex_demo
+all: main
 
-lex_demo: $(LEXER_SRC) tests/lex_demo.c
-	$(CC) $(CFLAGS) src/lexer.c tests/lex_demo.c -o lex_demo
+main: $(LEXER_SRC) src/main.c
+	$(CC) $(CFLAGS) src/token.c src/lexer.c src/main.c -o main
 
-test_lexer: $(LEXER_SRC) tests/test_lexer.c
-	$(CC) $(CFLAGS) src/lexer.c tests/test_lexer.c -o test_lexer
+test_lexer: $(LEXER_SRC) tests/tests_lexer.c
+	$(CC) $(CFLAGS) src/token.c src/lexer.c tests/tests_lexer.c -o tests_lexer
 
-test: test_lexer
-	./test_lexer
+test: tests_lexer
+	./tests_lexer
 
-debug: $(LEXER_SRC) tests/lex_demo.c tests/test_lexer.c
-	$(CC) $(CFLAGS) $(DEBUG_FLAGS) src/lexer.c tests/lex_demo.c -o lex_demo
-	$(CC) $(CFLAGS) $(DEBUG_FLAGS) src/lexer.c tests/test_lexer.c -o test_lexer
+debug: $(LEXER_SRC) src/main.c tests/tests_lexer.c
+	$(CC) $(CFLAGS) $(DEBUG_FLAGS) src/token.c src/lexer.c src/main.c -o main
+	$(CC) $(CFLAGS) $(DEBUG_FLAGS) src/token.c src/lexer.c tests/tests_lexer.c -o tests_lexer
 
 clean:
-	rm -f lex_demo test_lexer
+	rm -f main tests_lexer
 
 .PHONY: all debug test clean

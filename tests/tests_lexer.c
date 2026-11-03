@@ -57,6 +57,7 @@ static void check_error(const char *input, lex_status expected) {
                input, expected, status);
         failed++;
     }
+    tokens_free(tokens);
 }
 
 int main(void) {
@@ -89,15 +90,18 @@ int main(void) {
     check("echo hi # comment", "[echo][hi]");
     check("echo a#b", "[echo][a#b]");
 
+    // >&
+    check("cmd >& file", "[cmd]>&[file]");
+
     // строка не дописана
-    check_error("echo 'abc", LEX_INCOMPLETE);
-    check_error("echo \"abc", LEX_INCOMPLETE);
-    check_error("echo a \\\n", LEX_INCOMPLETE);
+    check_error("echo 'abc", LEX_LOGICAL_ERROR);
+    check_error("echo \"abc", LEX_LOGICAL_ERROR);
+    check_error("echo a \\\n", LEX_LOGICAL_ERROR);
 
     // конструкции, которых нет
-    check_error("echo hi 2>file", LEX_UNSUPPORTED);
-    check_error("cat <<EOF", LEX_UNSUPPORTED);
-    check_error("cmd &> file", LEX_UNSUPPORTED);
+    check_error("echo hi 2>file", LEX_LOGICAL_ERROR);
+    check_error("cat <<EOF", LEX_LOGICAL_ERROR);
+    check_error("cmd &> file", LEX_LOGICAL_ERROR);
     check("echo 2 >file", "[echo][2]>[file]");
     check("echo \"2\">file", "[echo][2]>[file]");
 

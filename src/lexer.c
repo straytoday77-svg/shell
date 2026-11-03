@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "lexer.h"
+#include "token.h"
 
 typedef struct {
     const char *text;   // вся строка 
@@ -15,6 +16,70 @@ typedef struct {
     token *head;        // первая лексема списка 
     token *tail;        // последняя лексема списка 
 } lexer;
+
+
+// Прототипы static функций 
+static void lexer_init(lexer *lx, const char *text);
+static int is_blank(char c);
+static int is_operator_char(char c);
+static int is_word_end(char c);
+static lex_status add_token(lexer *lx, token_type type, const char *text, int len);
+static lex_status add_operator(lexer *lx, token_type type, int len);
+static lex_status read_operator(lexer *lx);
+static void add_char(lexer *lx, char c);
+static int is_continuation(const lexer *lx);
+static lex_status skip_continuation(lexer *lx);
+static lex_status read_single_quote(lexer *lx);
+static lex_status read_double_quote(lexer *lx);
+static lex_status read_backslash(lexer *lx);
+static int is_fd_redirect(const lexer *lx, int start);
+static lex_status read_word(lexer *lx);
+static void skip_comment(lexer *lx);
+static lex_status lex_all(lexer *lx);
+
+
+lex_status lexer_run(const char *text, token **result) {
+    lexer lx;
+    lex_status status;
+
+    *result = NULL;
+    lexer_init(&lx, text);
+
+    // слово не длиннее всей строки
+    lx.word = malloc(strlen(text) + 1);
+    if (lx.word == NULL) {
+        exit(EXIT_FAILURE);  // выход при нехватке памяти
+    }
+
+    status = lex_all(&lx);
+    free(lx.word);
+
+    if (status != LEX_OK) {
+        tokens_free(lx.head);
+        return status;
+    }
+    *result = lx.head;
+    return LEX_OK;
+}
+
+const char *lex_error_message(lex_status status) {
+    if (status == LEX_LOGICAL_ERROR) {
+        return "syntax error: лексическая ошибка ввода";
+    } 
+    if (status == LEX_INTERNAL_ERROR) {
+        return "internal error: внутренняя ошибка";
+    }
+    return "неизвестная ошибка";
+}
+
+
+static void lexer_init(lexer*lx, const char *text) {
+    lx->text = text;
+    lx->pos = 0;
+    lx->word_len = 0;
+    lx->head = NULL;
+    lx->tail = NULL;
+}
 
 static int is_blank(char c) {
     return c == ' ' || c == '\t';
@@ -34,12 +99,11 @@ static int is_word_end(char c) {
 static lex_status add_token(lexer *lx, token_type type, const char *text, int len) {
     token *t = malloc(sizeof(token));
     if (t == NULL) {
-        return LEX_NO_MEMORY;
+        exit(EXIT_FAILURE);
     }
     t->text = malloc(len + 1);
     if (t->text == NULL) {
-        free(t);
-        return LEX_NO_MEMORY;
+        exit(EXIT_FAILURE);
     }
     memcpy(t->text, text, len);
     t->text[len] = '\0';
@@ -75,20 +139,19 @@ static lex_status read_operator(lexer *lx) {
     if (c == '>' && next == '>') {
         return add_operator(lx, TOK_APPEND, 2);
     }
+    if (c == '>' && next == '&') {
+        return add_operator(lx, TOK_GREAT_AMP, 2);
+    }
 
-    // операторы, которых нет: |& &> << <> <& >| >&
-    if (c == '|' && next == '&') {
-        return LEX_UNSUPPORTED;
+
+    // Операторы, которых нет, вызывают LEX_LOGICAL_ERROR
+    if ((c == '|' && next == '&') ||
+        (c == '&' && next == '>') ||
+        (c == '<' && (next == '<' || next == '>' || next == '&')) ||
+        (c == '>' && next == '|')) {
+        return LEX_LOGICAL_ERROR;
     }
-    if (c == '&' && next == '>') {
-        return LEX_UNSUPPORTED;
-    }
-    if (c == '<' && (next == '<' || next == '>' || next == '&')) {
-        return LEX_UNSUPPORTED;
-    }
-    if (c == '>' && (next == '|' || next == '&')) {
-        return LEX_UNSUPPORTED;
-    }
+
 
     if (c == '|') {
         return add_operator(lx, TOK_PIPE, 1);
@@ -124,7 +187,7 @@ static int is_continuation(const lexer *lx) {
 static lex_status skip_continuation(lexer *lx) {
     lx->pos += 2;
     if (lx->text[lx->pos] == '\0') {
-        return LEX_INCOMPLETE;
+        return LEX_LOGICAL_ERROR;
     }
     return LEX_OK;
 }
@@ -134,7 +197,7 @@ static lex_status read_single_quote(lexer *lx) {
     lx->pos++;                       // пропускаем первую кавычку
     while (lx->text[lx->pos] != '\'') {
         if (lx->text[lx->pos] == '\0') {
-            return LEX_INCOMPLETE;   // кавычку не закрыли
+            return LEX_LOGICAL_ERROR;   // кавычку не закрыли
         }
         add_char(lx, lx->text[lx->pos]);
         lx->pos++;
@@ -152,7 +215,7 @@ static lex_status read_double_quote(lexer *lx) {
     while (lx->text[lx->pos] != '"') {
         c = lx->text[lx->pos];
         if (c == '\0') {
-            return LEX_INCOMPLETE;   // кавычку не закрыли
+            return LEX_LOGICAL_ERROR;   // кавычку не закрыли
         }
         next = lx->text[lx->pos + 1];   // c не конец строки
 
@@ -235,7 +298,7 @@ static lex_status read_word(lexer *lx) {
         return status;
     }
     if (is_fd_redirect(lx, start)) {
-        return LEX_UNSUPPORTED;
+        return LEX_LOGICAL_ERROR;
     }
     return add_token(lx, TOK_WORD, lx->word, lx->word_len);
 }
@@ -273,67 +336,4 @@ static lex_status lex_all(lexer *lx) {
         }
     }
     return status;
-}
-
-lex_status lexer_run(const char *text, token **result) {
-    lexer lx;
-    lex_status status;
-
-    *result = NULL;
-    lx.text = text;
-    lx.pos = 0;
-    lx.word_len = 0;
-    lx.head = NULL;
-    lx.tail = NULL;
-
-    // слово не длиннее всей строки
-    lx.word = malloc(strlen(text) + 1);
-    if (lx.word == NULL) {
-        return LEX_NO_MEMORY;
-    }
-
-    status = lex_all(&lx);
-    free(lx.word);
-
-    if (status != LEX_OK) {
-        tokens_free(lx.head);
-        return status;
-    }
-    *result = lx.head;
-    return LEX_OK;
-}
-
-void tokens_free(token *head) {
-    token *next;
-
-    while (head != NULL) {
-        next = head->next;
-        free(head->text);
-        free(head);
-        head = next;
-    }
-}
-
-void tokens_dump(const token *head) {
-    const token *t;
-
-    for (t = head; t != NULL; t = t->next) {
-        if (t->type == TOK_WORD) {
-            printf("WORD [%s]\n", t->text);
-        } else if (t->type == TOK_NEWLINE) {
-            printf("NEWLINE\n");
-        } else {
-            printf("OP [%s]\n", t->text);
-        }
-    }
-}
-
-const char *lex_error_message(lex_status status) {
-    if (status == LEX_INCOMPLETE) {
-        return "syntax error: неожиданный конец ввода";
-    }
-    if (status == LEX_UNSUPPORTED) {
-        return "syntax error: неподдерживаемый оператор или перенаправление";
-    }
-    return "недостаточно памяти";
 }

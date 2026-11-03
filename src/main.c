@@ -1,13 +1,9 @@
 
-// Читает строки с клавиатуры и печатает лексемы каждой строки.
-
 #include <stdio.h>
-
 #include "lexer.h"
 
 #define MAX_LINE 1000
 
-// Читает одну строку (вместе с '\n') в buf. Возвращает 0, если ввод закончился
 static int read_line(char *buf) {
     int len = 0;
     int c = fgetc(stdin);
@@ -15,9 +11,7 @@ static int read_line(char *buf) {
     while (c != EOF && len < MAX_LINE - 1) {
         buf[len] = c;
         len++;
-        if (c == '\n') {
-            break;
-        }
+        if (c == '\n') break;
         c = fgetc(stdin);
     }
     buf[len] = '\0';
@@ -29,7 +23,7 @@ int main(void) {
     token *tokens;
     lex_status status;
 
-    printf("lex> ");
+    printf("shell> ");
     while (read_line(line)) {
         status = lexer_run(line, &tokens);
         if (status == LEX_OK) {
@@ -38,7 +32,7 @@ int main(void) {
         } else {
             printf("shell: %s\n", lex_error_message(status));
         }
-        printf("lex> ");
+        printf("shell> ");
     }
     printf("\n");
     return 0;
