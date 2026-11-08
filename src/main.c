@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
     while (read_line(line)) {
         status = lexer_run(line, &tokens);
         if (status == LEX_OK) {
-            node *ast = parser(tokens);
+            node *ast = parse(tokens);
             if (ast) {
                 if (dump_ast) {
                     node_dump(ast, 0);

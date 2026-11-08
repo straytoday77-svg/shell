@@ -19,8 +19,11 @@ static const token *advance(parser *p) {
 }
 
 static int check(parser *p, token_type type) {
-    if (!p->cur) return 0;
-    return p->cur->type == type;
+    const token *t = peek(p);
+    if (!t) {
+        return 0;
+    }
+    return t->type == type;
 }
 
 static int match(parser *p, token_type type) {
