@@ -3,6 +3,7 @@
 #include <string.h>
 #include "lexer.h"
 #include "parser.h"
+#include "exec.h"
 
 #define MAX_LINE 1000
 
@@ -39,7 +40,7 @@ int main(int argc, char **argv) {
                 if (dump_ast) {
                     node_dump(ast, 0);
                 } else {
-                    printf("[AST построен успешно]\n");
+                    exec_ast(ast);
                 }
                 node_free(ast);
             } else {

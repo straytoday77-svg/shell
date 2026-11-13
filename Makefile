@@ -10,7 +10,7 @@ CC = gcc
 CFLAGS = -std=c2x -Wall -Wextra -D_POSIX_C_SOURCE=200809L -Isrc
 DEBUG_FLAGS = -g -fsanitize=address,undefined
 
-SRC = src/token.c src/lexer.c src/ast.c src/parser.c
+SRC = src/token.c src/lexer.c src/ast.c src/parser.c src/exec.c
 
 all: main
 
