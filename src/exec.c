@@ -1,256 +1,293 @@
+// Модуль exec: выполнение простых команд, конвейеров, логических списков и подоболочек
+
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 #include <sys/wait.h>
-#include <fcntl.h>
+#include <unistd.h>
+
+#include "builtins.h"
 #include "exec.h"
+#include "jobs.h"
+#include "redir.h"
 
 // Прототипы локальных функций
-static int apply_redirs(redir *r);
-static int is_builtin(const char *cmd);
-static int run_builtin(node *n);
-static int exec_simple(node *n);
-static int exec_pipeline(node *n);
-static int exec_and_or(node *n);
-static int exec_list(node *n);
-static int exec_subshell(node *n);
+static int exec_simple(const node *n, int bg, int last_status, int *should_exit, int *exit_code);
+static int exec_pipeline(const node *n, int bg, int last_status);
+static int exec_subshell(const node *n, int bg, int last_status);
+static void restore_fds(int in, int out, int err);
+static void run_external(const node *n);
 
+// Формирует NULL-терминированный массив argv и заменяет образ дочернего процесса через execvp
+static void run_external(const node *n) {
+    char **argv = (char **)malloc(sizeof(char *) * (size_t)(n->argc + 1));
+    if (!argv) exit(EXIT_FAILURE);
+    for (int i = 0; i < n->argc; i++) argv[i] = n->args[i];
+    argv[n->argc] = NULL; // требование execvp: массив аргументов должен заканчиваться NULL
 
-// Главная функция обхода (выбирает, как выполнять узел)
-int exec_ast(node *n) {
-    if (!n) return 0;
-
-    switch (n->type) {
-        case NODE_SIMPLE:   return exec_simple(n);
-        case NODE_PIPELINE: return exec_pipeline(n);
-        case NODE_AND_OR:   return exec_and_or(n);
-        case NODE_LIST:     return exec_list(n);
-        case NODE_SUBSHELL: return exec_subshell(n);
-    }
-    return 0;
+    execvp(argv[0], argv);
+    // сюда управление доходит только при ошибке execvp: 127 - файл не найден, 126 - нет
+    // прав/каталог
+    int code = (errno == ENOENT) ? 127 : 126;
+    fprintf(stderr, "mysh: %s: %s\n", argv[0], strerror(errno));
+    free((void *)argv);
+    exit(code); // дочерний процесс ни в коем случае не должен возвращаться в цикл парсера
 }
 
+// Восстанавливает исходные дескрипторы 0, 1, 2 после выполнения встроенной команды с редиректами
+static void restore_fds(int in, int out, int err) {
+    if (in >= 0) {
+        dup2(in, STDIN_FILENO);
+        close(in);
+    }
+    if (out >= 0) {
+        dup2(out, STDOUT_FILENO);
+        close(out);
+    }
+    if (err >= 0) {
+        dup2(err, STDERR_FILENO);
+        close(err);
+    }
+}
 
-// Применяет перенаправления (<, >, >>) через open и dup2
-static int apply_redirs(redir *r) {
-    while (r) {
-        int fd;
-        if (r->type == REDIR_INPUT) {
-            fd = open(r->filename, O_RDONLY);
-        } else if (r->type == REDIR_OUTPUT) {
-            // флаги: запись, создать если нет, обрезать до 0. Права 0666
-            fd = open(r->filename, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+// Главный рекурсивный диспетчер обхода дерева команд AST
+int exec_ast(const node *n, int last_status, int *should_exit, int *exit_code) {
+    if (!n) return last_status;
+    if (n->type == NODE_SIMPLE) return exec_simple(n, 0, last_status, should_exit, exit_code);
+    if (n->type == NODE_PIPELINE) return exec_pipeline(n, 0, last_status);
+    if (n->type == NODE_SUBSHELL) return exec_subshell(n, 0, last_status);
+
+    // условные операторы && и || с вычислением
+    if (n->type == NODE_AND_OR) {
+        int st = exec_ast(n->left, last_status, should_exit, exit_code);
+        if (*should_exit) return st;
+        if (n->op == TOK_AND && st == 0) return exec_ast(n->right, st, should_exit, exit_code);
+        if (n->op == TOK_OR && st != 0) return exec_ast(n->right, st, should_exit, exit_code);
+        return st;
+    }
+
+    // список команд через ';' (последовательно) или '&' (запуск левой части в фоне)
+    if (n->type == NODE_LIST) {
+        int st = 0;
+        if (n->op == TOK_AMP) {
+            if (n->left->type == NODE_SIMPLE && !is_builtin(n->left->args[0])) {
+                st = exec_simple(n->left, 1, last_status, should_exit, exit_code);
+            } else if (n->left->type == NODE_PIPELINE) {
+                st = exec_pipeline(n->left, 1, last_status);
+            } else if (n->left->type == NODE_SUBSHELL) {
+                st = exec_subshell(n->left, 1, last_status);
+            } else {
+                // составной элемент списка в фоне (например, "a && b &") идёт в отдельном потомке
+                pid_t pid = fork();
+                if (pid < 0) {
+                    fprintf(stderr, "mysh: fork: %s\n", strerror(errno));
+                    return 1;
+                }
+                if (pid == 0) {
+                    if (jobs_is_interactive()) {
+                        setpgid(0, 0);
+                        jobs_restore_signals();
+                    }
+                    int ex = 0, code = 0;
+                    int r = exec_ast(n->left, last_status, &ex, &code);
+                    exit(ex ? code : r);
+                }
+                if (jobs_is_interactive()) setpgid(pid, pid);
+                char cmd[256] = "";
+                node_to_buf(n->left, cmd, sizeof(cmd));
+                jobs_add(pid, &pid, 1, cmd, 1);
+            }
         } else {
-            // флаги: запись, создать если нет, писать в конец
-            fd = open(r->filename, O_WRONLY | O_CREAT | O_APPEND, 0666);
+            st = exec_ast(n->left, last_status, should_exit, exit_code);
         }
-
-        if (fd < 0) {
-            perror("shell"); // Выведет ошибку, если файл не найден или нет прав
-            return -1;
-        }
-
-        // подменяем стандартные потоки
-        if (r->type == REDIR_INPUT) dup2(fd, STDIN_FILENO);
-        else dup2(fd, STDOUT_FILENO);
-
-        close(fd);
-        r = r->next;
+        if (*should_exit) return st;
+        return n->right ? exec_ast(n->right, st, should_exit, exit_code) : st;
     }
     return 0;
 }
 
-
-// Встроенные команды (builtins)
-static int is_builtin(const char *cmd) {
-    return strcmp(cmd, "cd") == 0 || strcmp(cmd, "pwd") == 0 ||
-           strcmp(cmd, "echo") == 0 || strcmp(cmd, "exit") == 0 ||
-           strcmp(cmd, "help") == 0;
-}
-
-static int run_builtin(node *n) {
-    char *cmd = n->args[0];
-
-    if (strcmp(cmd, "cd") == 0) {
-        char *dir = n->argc > 1 ? n->args[1] : getenv("HOME");
-        if (!dir) {
-            fprintf(stderr, "shell: cd: HOME не задан\n");
-            return 1;
-        }
-        if (chdir(dir) != 0) {
-            perror("shell: cd");
-            return 1;
-        }
-        return 0;
-    }
-    
-    if (strcmp(cmd, "pwd") == 0) {
-        char cwd[1024];
-        if (getcwd(cwd, sizeof(cwd))) {
-            printf("%s\n", cwd);
-            return 0;
-        } else {
-            perror("shell: pwd");
-            return 1;
-        }
-    }
-    
-    if (strcmp(cmd, "echo") == 0) {
-        int i = 1;
-        int n_flag = 0;
-        if (n->argc > 1 && strcmp(n->args[1], "-n") == 0) {
-            n_flag = 1;
-            i = 2;
-        }
-        for (; i < n->argc; i++) {
-            printf("%s", n->args[i]);
-            if (i < n->argc - 1) printf(" ");
-        }
-        if (!n_flag) printf("\n");
-        return 0;
-    }
-    
-    if (strcmp(cmd, "exit") == 0) {
-        exit(n->argc > 1 ? atoi(n->args[1]) : 0);
-    }
-    
-    if (strcmp(cmd, "help") == 0) {
-        printf("Встроенные команды: cd, pwd, echo, exit, help\n");
-        return 0;
-    }
-    return 0;
-}
-
-
-static int exec_simple(node *n) {
-    if (n->argc == 0) {
-        // команды нет, только редиректы (> file.txt)
-        return apply_redirs(n->redirs) == 0 ? 0 : 1;
-    }
-
+// Выполняет простую команду (встроенную в текущем процессе или внешнюю через fork + execvp)
+static int exec_simple(const node *n, int bg, int last_status, int *should_exit, int *exit_code) {
     if (is_builtin(n->args[0])) {
-        // сохраняем потоки после редиректов
-        int saved_in = dup(STDIN_FILENO);
-        int saved_out = dup(STDOUT_FILENO);
-
-        if (apply_redirs(n->redirs) < 0) {
-            dup2(saved_in, STDIN_FILENO); dup2(saved_out, STDOUT_FILENO);
-            close(saved_in); close(saved_out);
+        // сохраняем оригинальные 0, 1, 2 перед перенаправлением, чтобы восстановить их после
+        // builtin
+        int in = dup(STDIN_FILENO);
+        int out = dup(STDOUT_FILENO);
+        int err = dup(STDERR_FILENO);
+        if (in < 0 || out < 0 || err < 0) {
+            restore_fds(in, out, err);
+            fprintf(stderr, "mysh: dup: %s\n", strerror(errno));
             return 1;
         }
-
-        int status = run_builtin(n);
-
-        // возвращаем как было
-        dup2(saved_in, STDIN_FILENO); dup2(saved_out, STDOUT_FILENO);
-        close(saved_in); close(saved_out);
-        return status;
+        if (apply_redirs(n->redirs) < 0) {
+            restore_fds(in, out, err);
+            return 1;
+        }
+        if (strcmp(n->args[0], "exec") == 0) {
+            // для exec не восстанавливаем дескрипторы: "exec > log" меняет потоки самого шелла
+            close(in);
+            close(out);
+            close(err);
+            return run_builtin(n, last_status, should_exit, exit_code);
+        }
+        int st = run_builtin(n, last_status, should_exit, exit_code);
+        restore_fds(in, out, err);
+        return st;
     }
 
     // для внешней команды делаем fork
     pid_t pid = fork();
-    if (pid == 0) { // код ребёнка
-        if (apply_redirs(n->redirs) < 0) {
-            exit(1);
-        }
-        
-        char **argv = malloc((n->argc + 1) * sizeof(char *));
-        for (int i = 0; i < n->argc; i++) argv[i] = n->args[i];
-        argv[n->argc] = NULL;
-
-        execvp(argv[0], argv);
-        
-        // если execvp вернул управление, значит произошла ошибка (файл не найден)
-        perror("shell: exec");
-        exit(127);
-    } else if (pid > 0) { // код родителя
-        int status;
-        waitpid(pid, &status, 0); // ждём завершения ребенка
-        if (WIFEXITED(status)) return WEXITSTATUS(status);
-        if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    if (pid < 0) {
+        fprintf(stderr, "mysh: fork: %s\n", strerror(errno));
+        return 1;
     }
-    return 1;
-}
-
-
-// Запуск (pipe): cmd1 | cmd2
-static int exec_pipeline(node *n) {
-    int fd[2];
-    pipe(fd); // fd[0] - чтение, fd[1] - запись
-
-    pid_t pid1 = fork();
-    if (pid1 == 0) {
-        dup2(fd[1], STDOUT_FILENO); // вывод идет в канал
-        close(fd[0]);
-        close(fd[1]);
-        exit(exec_ast(n->left));    // рекурсивно запускаем левую команду
-    }
-
-    pid_t pid2 = fork();
-    if (pid2 == 0) {
-        dup2(fd[0], STDIN_FILENO);  // чтение идет из канала
-        close(fd[0]);
-        close(fd[1]);
-        exit(exec_ast(n->right));   // рекурсивно запускаем правую команду
-    }
-
-    close(fd[0]);
-    close(fd[1]);
-
-    int status1, status2;
-    waitpid(pid1, &status1, 0);
-    waitpid(pid2, &status2, 0);
-
-    // код возврата - код последней команды
-    if (WIFEXITED(status2)) return WEXITSTATUS(status2);
-    return 1;
-}
-
-
-// Логическое И / ИЛИ: cmd1 && cmd2
-static int exec_and_or(node *n) {
-    int status = exec_ast(n->left);
-    
-    if (n->op == TOK_AND && status == 0) { // &&
-        return exec_ast(n->right);
-    } else if (n->op == TOK_OR && status != 0) { // ||
-        return exec_ast(n->right);
-    }
-    
-    return status;
-}
-
-
-// Список команд: cmd1 ; cmd2 &
-static int exec_list(node *n) {
-    if (n->op == TOK_AMP) { // & (запуск в фоне)
-        pid_t pid = fork();
-        if (pid == 0) {
-            exit(exec_ast(n->left));
-        }
-        printf("[Запущено в фоне, PID: %d]\n", pid);
-        if (n->right) return exec_ast(n->right);
-        return 0;
-    } else { // ; (последовательное)
-        int status = exec_ast(n->left);
-        if (n->right) return exec_ast(n->right);
-        return status;
-    }
-}
-
-
-// Подоболочка: ( cmd1 ; cmd2 )
-static int exec_subshell(node *n) {
-    pid_t pid = fork();
     if (pid == 0) {
+        // в дочернем процессе настраиваем группу процессов и возвращаем стандартную реакцию на
+        // сигналы
+        if (jobs_is_interactive()) {
+            setpgid(0, 0);
+            if (!bg) tcsetpgrp(STDIN_FILENO, getpid());
+            jobs_restore_signals();
+        }
         if (apply_redirs(n->redirs) < 0) exit(1);
-        exit(exec_ast(n->body)); // весь список выполняется внутри ребенка
-    } else if (pid > 0) {
-        int status;
-        waitpid(pid, &status, 0);
-        if (WIFEXITED(status)) return WEXITSTATUS(status);
-        if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+        run_external(n);
     }
-    return 1;
+
+    // дублируем setpgid в родителе, чтобы избежать гонки race condition с дочерним процессом
+    if (jobs_is_interactive()) setpgid(pid, pid);
+    char cmd[256] = "";
+    node_to_buf(n, cmd, sizeof(cmd));
+    int id = jobs_add(pid, &pid, 1, cmd, bg);
+    return bg ? 0 : jobs_wait_fg(id);
+}
+
+// Выполняет конвейер из произвольного числа команд (cmd1 | cmd2 | ... | cmdk) параллельно
+static int exec_pipeline(const node *n, int bg, int last_status) {
+    const node *cmds[32];
+    token_type ops[32];
+    int k = 0;
+
+    // парсер строит левоассоциативное дерево ((c1 | c2) | c3) - раскладываем его в плоский массив
+    const node *cur = n;
+    while (cur->type == NODE_PIPELINE && k < 31) {
+        cmds[k] = cur->right;
+        ops[k] = cur->op;
+        k++;
+        cur = cur->left;
+    }
+    cmds[k++] = cur;
+    if (k < 2) return 1;
+
+    // разворачиваем массив, чтобы команды шли слева направо: cmds[0], cmds[1], ..., cmds[k-1]
+    for (int i = 0; i < k / 2; i++) {
+        const node *tmp = cmds[i];
+        cmds[i] = cmds[k - 1 - i];
+        cmds[k - 1 - i] = tmp;
+        if (i < (k - 1) / 2) {
+            token_type top = ops[i];
+            ops[i] = ops[k - 2 - i];
+            ops[k - 2 - i] = top;
+        }
+    }
+
+    // создаём k - 1 каналов (pipe) между соседними командами конвейера
+    int pfd[32][2];
+    pid_t pids[32];
+    for (int i = 0; i < k - 1; i++) {
+        if (pipe(pfd[i]) < 0) {
+            for (int j = 0; j < i; j++) {
+                close(pfd[j][0]);
+                close(pfd[j][1]);
+            }
+            fprintf(stderr, "mysh: pipe: %s\n", strerror(errno));
+            return 1;
+        }
+    }
+
+    // порождаем все k процессов конвейера одновременно
+    for (int i = 0; i < k; i++) {
+        pids[i] = fork();
+        if (pids[i] < 0) {
+            for (int j = 0; j < k - 1; j++) {
+                close(pfd[j][0]);
+                close(pfd[j][1]);
+            }
+            fprintf(stderr, "mysh: fork: %s\n", strerror(errno));
+            return 1;
+        }
+        if (pids[i] == 0) {
+            if (jobs_is_interactive()) {
+                // все процессы конвейера объединяются в одну группу с pgid первого процесса pids[0]
+                pid_t pg = (i == 0) ? getpid() : pids[0];
+                setpgid(0, pg);
+                if (!bg && i == 0) tcsetpgrp(STDIN_FILENO, pg);
+                jobs_restore_signals();
+            }
+            // подключаем stdin к предыдущему каналу, а stdout - к следующему каналу
+            if (i > 0) dup2(pfd[i - 1][0], STDIN_FILENO);
+            if (i < k - 1) dup2(pfd[i][1], STDOUT_FILENO);
+            // закрываем все концы всех каналов, иначе читатель не получит EOF и конвейер зависнет
+            for (int j = 0; j < k - 1; j++) {
+                close(pfd[j][0]);
+                close(pfd[j][1]);
+            }
+
+            const node *st = cmds[i];
+            // сначала применяем собственные перенаправления команды, затем |& (по ТЗ)
+            if (apply_redirs(st->redirs) < 0) exit(1);
+            if (i < k - 1 && ops[i] == TOK_PIPE_AMP) dup2(STDOUT_FILENO, STDERR_FILENO);
+
+            if (st->type == NODE_SIMPLE) {
+                // встроенная команда в конвейере работает в потомке и не меняет состояние шелла
+                if (is_builtin(st->args[0])) {
+                    int dummy1 = 0, dummy2 = 0;
+                    exit(run_builtin(st, last_status, &dummy1, &dummy2));
+                }
+                run_external(st);
+            } else {
+                // подоболочка внутри конвейера (например, (a; b) | c)
+                int dummy1 = 0, dummy2 = 0;
+                int r = exec_ast(st->body, last_status, &dummy1, &dummy2);
+                exit(dummy1 ? dummy2 : r);
+            }
+        }
+        if (jobs_is_interactive()) setpgid(pids[i], pids[0]);
+    }
+
+    // родитель обязан закрыть все дескрипторы каналов у себя
+    for (int j = 0; j < k - 1; j++) {
+        close(pfd[j][0]);
+        close(pfd[j][1]);
+    }
+
+    char cmd[256] = "";
+    node_to_buf(n, cmd, sizeof(cmd));
+    int id = jobs_add(pids[0], pids, k, cmd, bg);
+    return bg ? 0 : jobs_wait_fg(id);
+}
+
+// Выполняет подоболочку ( список ) в отдельном дочернем процессе
+static int exec_subshell(const node *n, int bg, int last_status) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "mysh: fork: %s\n", strerror(errno));
+        return 1;
+    }
+    if (pid == 0) {
+        if (jobs_is_interactive()) {
+            setpgid(0, 0);
+            if (!bg) tcsetpgrp(STDIN_FILENO, getpid());
+            jobs_restore_signals();
+        }
+        if (apply_redirs(n->redirs) < 0) exit(1);
+        int ex = 0, code = 0;
+        int st = exec_ast(n->body, last_status, &ex, &code);
+        exit(ex ? code : st);
+    }
+    if (jobs_is_interactive()) setpgid(pid, pid);
+    char cmd[256] = "";
+    node_to_buf(n, cmd, sizeof(cmd));
+    int id = jobs_add(pid, &pid, 1, cmd, bg);
+    return bg ? 0 : jobs_wait_fg(id);
 }
