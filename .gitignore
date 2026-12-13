@@ -1,3 +1,5 @@
 # собранные программы
-main
-test_lexer
+mysh
+tests_lexer
+tests_parser
+*.o
