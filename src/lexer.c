@@ -1,25 +1,22 @@
-
-// Делит строку на лексемы: слова и операторы.
+// Модуль lexer: лексический анализатор (кавычки, экранирование, операторы, комментарии)
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "lexer.h"
-#include "token.h"
 
+// Внутреннее состояние лексера при проходе по входной строке
 typedef struct {
-    const char *text;   // вся строка 
-    int pos;            // где мы сейчас в строке 
-    char *word;         // сюда собирается текущее слово 
-    int word_len;       // сколько символов уже в слове 
-    token *head;        // первая лексема списка 
-    token *tail;        // последняя лексема списка 
+    const char *text; // вся строка
+    int pos;          // где мы сейчас в строке
+    char *word;       // сюда собирается текущее слово
+    int word_len;     // сколько символов уже в слове
+    token *head;      // первая лексема списка
+    token *tail;      // последняя лексема списка
 } lexer;
 
-
-// Прототипы static функций 
-static void lexer_init(lexer *lx, const char *text);
+// Прототипы static функций
 static int is_blank(char c);
 static int is_operator_char(char c);
 static int is_word_end(char c);
@@ -27,90 +24,93 @@ static lex_status add_token(lexer *lx, token_type type, const char *text, int le
 static lex_status add_operator(lexer *lx, token_type type, int len);
 static lex_status read_operator(lexer *lx);
 static void add_char(lexer *lx, char c);
-static int is_continuation(const lexer *lx);
-static lex_status skip_continuation(lexer *lx);
 static lex_status read_single_quote(lexer *lx);
 static lex_status read_double_quote(lexer *lx);
 static lex_status read_backslash(lexer *lx);
-static int is_fd_redirect(const lexer *lx, int start);
 static lex_status read_word(lexer *lx);
-static void skip_comment(lexer *lx);
-static lex_status lex_all(lexer *lx);
 
-
+// Главная функция лексера: проходит по всей строке и формирует связный список токенов
 lex_status lexer_run(const char *text, token **result) {
-    lexer lx;
-    lex_status status;
+    lexer lx = {.text = text};
 
     *result = NULL;
-    lexer_init(&lx, text);
 
-    // слово не длиннее всей строки
+    // буфер под слово не может превысить длину всей входной строки
     lx.word = malloc(strlen(text) + 1);
-    if (lx.word == NULL) {
-        exit(EXIT_FAILURE);  // выход при нехватке памяти
+    if (!lx.word) {
+        return LEX_INTERNAL_ERROR;
     }
 
-    status = lex_all(&lx);
-    free(lx.word);
+    lex_status st = LEX_OK;
+    while (st == LEX_OK) {
+        while (is_blank(lx.text[lx.pos])) lx.pos++; // пропускаем пробелы и табуляции
+        char c = lx.text[lx.pos];
 
-    if (status != LEX_OK) {
+        if (c == '\0') break;
+        if (c == '#') {
+            // комментарий '#' в начале слова отбрасывает все символы до конца текущей строки
+            while (lx.text[lx.pos] != '\0' && lx.text[lx.pos] != '\n') lx.pos++;
+        } else if (c == '\n') {
+            st = add_operator(&lx, TOK_NEWLINE, 1);
+        } else if (c == '\\' && lx.text[lx.pos + 1] == '\n') {
+            // продолжение строки вне слова: пропускаем '\' и '\n'
+            lx.pos += 2;
+            if (lx.text[lx.pos] == '\0') st = LEX_INCOMPLETE;
+        } else if (is_operator_char(c)) {
+            st = read_operator(&lx);
+        } else {
+            st = read_word(&lx);
+        }
+    }
+
+    free(lx.word);
+    if (st != LEX_OK) {
+        // при ошибке или незавершённом вводе освобождаем уже созданные токены без утечек
         tokens_free(lx.head);
-        return status;
+        return st;
     }
     *result = lx.head;
     return LEX_OK;
 }
 
+// Возвращает текстовое сообщение об ошибке для вывода в stderr
 const char *lex_error_message(lex_status status) {
-    if (status == LEX_LOGICAL_ERROR) {
-        return "syntax error: лексическая ошибка ввода";
-    } 
     if (status == LEX_INTERNAL_ERROR) {
-        return "internal error: внутренняя ошибка";
+        return "internal error: нехватка памяти";
     }
-    return "неизвестная ошибка";
+    return "syntax error: незавершённая или некорректная конструкция";
 }
 
+// Проверяет пробельные разделители слов (пробел и табуляция)
+static int is_blank(char c) { return c == ' ' || c == '\t'; }
 
-static void lexer_init(lexer*lx, const char *text) {
-    lx->text = text;
-    lx->pos = 0;
-    lx->word_len = 0;
-    lx->head = NULL;
-    lx->tail = NULL;
-}
-
-static int is_blank(char c) {
-    return c == ' ' || c == '\t';
-}
-
+// Проверяет символы, из которых строятся операторы
 static int is_operator_char(char c) {
-    return c == '|' || c == '&' || c == ';' || c == '(' || c == ')'
-        || c == '<' || c == '>';
+    return c == '|' || c == '&' || c == ';' || c == '(' || c == ')' || c == '<' || c == '>';
 }
 
-// Слово заканчивается на пробеле, переводе строки или операторе
+// Проверяет, заканчивается ли текущее слово (конец строки, '\n', пробел или оператор)
 static int is_word_end(char c) {
     return c == '\0' || c == '\n' || is_blank(c) || is_operator_char(c);
 }
 
-// Добавляет в конец списка лексему, текст берётся из первых len символов text
+// Создаёт новый токен, копирует в него len символов из text и добавляет в хвост списка
 static lex_status add_token(lexer *lx, token_type type, const char *text, int len) {
     token *t = malloc(sizeof(token));
-    if (t == NULL) {
-        exit(EXIT_FAILURE);
+    if (!t) {
+        return LEX_INTERNAL_ERROR;
     }
-    t->text = malloc(len + 1);
-    if (t->text == NULL) {
-        exit(EXIT_FAILURE);
+    t->text = malloc((size_t)len + 1); // +1 байт под завершающий нуль '\0'
+    if (!t->text) {
+        free(t);
+        return LEX_INTERNAL_ERROR;
     }
-    memcpy(t->text, text, len);
+    memcpy(t->text, text, (size_t)len);
     t->text[len] = '\0';
     t->type = type;
     t->next = NULL;
 
-    if (lx->tail == NULL) {
+    if (!lx->tail) {
         lx->head = t;
     } else {
         lx->tail->next = t;
@@ -119,40 +119,44 @@ static lex_status add_token(lexer *lx, token_type type, const char *text, int le
     return LEX_OK;
 }
 
-// Добавляет оператор из len символов, которые лежат в строке с текущей позиции
+// Добавляет токен-оператор длины len и сдвигает позицию лексера pos на len символов
 static lex_status add_operator(lexer *lx, token_type type, int len) {
-    lex_status status = add_token(lx, type, lx->text + lx->pos, len);
+    lex_status st = add_token(lx, type, lx->text + lx->pos, len);
     lx->pos += len;
-    return status;
+    return st;
 }
 
+// Распознаёт оператор по правилу максимального совпадения (сначала 3 символа, затем 2, затем 1)
 static lex_status read_operator(lexer *lx) {
     char c = lx->text[lx->pos];
     char next = lx->text[lx->pos + 1];
 
+    // трёхсимвольный оператор &>> проверяется раньше двухсимвольного &> и односимвольного &
+    if (c == '&' && next == '>' && lx->text[lx->pos + 2] == '>') {
+        return add_operator(lx, TOK_APPEND_AMP, 3);
+    }
+
+    // двухсимвольные операторы
     if (c == '|' && next == '|') {
         return add_operator(lx, TOK_OR, 2);
     }
     if (c == '&' && next == '&') {
         return add_operator(lx, TOK_AND, 2);
     }
+    if (c == '|' && next == '&') {
+        return add_operator(lx, TOK_PIPE_AMP, 2);
+    }
     if (c == '>' && next == '>') {
         return add_operator(lx, TOK_APPEND, 2);
     }
-    if (c == '>' && next == '&') {
+    if (c == '<' && next == '>') {
+        return add_operator(lx, TOK_RDWR, 2);
+    }
+    if (c == '&' && next == '>') {
         return add_operator(lx, TOK_GREAT_AMP, 2);
     }
 
-
-    // Операторы, которых нет, вызывают LEX_LOGICAL_ERROR
-    if ((c == '|' && next == '&') ||
-        (c == '&' && next == '>') ||
-        (c == '<' && (next == '<' || next == '>' || next == '&')) ||
-        (c == '>' && next == '|')) {
-        return LEX_LOGICAL_ERROR;
-    }
-
-
+    // односимвольные операторы
     if (c == '|') {
         return add_operator(lx, TOK_PIPE, 1);
     }
@@ -174,166 +178,98 @@ static lex_status read_operator(lexer *lx) {
     return add_operator(lx, TOK_GREAT, 1);
 }
 
+// Добавляет один обработанный символ в буфер текущего слова
 static void add_char(lexer *lx, char c) {
     lx->word[lx->word_len] = c;
     lx->word_len++;
 }
 
-static int is_continuation(const lexer *lx) {
-    return lx->text[lx->pos] == '\\' && lx->text[lx->pos + 1] == '\n';
-}
-
-// Пропускает \ и перевод строки, если после них конец текста
-static lex_status skip_continuation(lexer *lx) {
-    lx->pos += 2;
-    if (lx->text[lx->pos] == '\0') {
-        return LEX_LOGICAL_ERROR;
-    }
-    return LEX_OK;
-}
-
-// Одинарные кавычки
+// Разбирает одинарные кавычки '': все символы внутри (включая '\') сохраняются буквально
 static lex_status read_single_quote(lexer *lx) {
-    lx->pos++;                       // пропускаем первую кавычку
+    lx->pos++; // пропускаем первую кавычку
     while (lx->text[lx->pos] != '\'') {
         if (lx->text[lx->pos] == '\0') {
-            return LEX_LOGICAL_ERROR;   // кавычку не закрыли
+            return LEX_INCOMPLETE; // кавычку не закрыли -> ждём ввод
         }
         add_char(lx, lx->text[lx->pos]);
         lx->pos++;
     }
-    lx->pos++;                       // пропускаем вторую кавычку
+    lx->pos++; // пропускаем вторую кавычку
     return LEX_OK;
 }
 
-// Двойные кавычки
+// Разбирает двойные кавычки "": '\' экранирует только '"', '\' и перевод строки '\n'
 static lex_status read_double_quote(lexer *lx) {
-    char c;
-    char next;
-
-    lx->pos++;                       // пропускаем первую кавычку
+    lx->pos++; // пропускаем первую кавычку
     while (lx->text[lx->pos] != '"') {
-        c = lx->text[lx->pos];
+        char c = lx->text[lx->pos];
         if (c == '\0') {
-            return LEX_LOGICAL_ERROR;   // кавычку не закрыли
+            return LEX_INCOMPLETE; // кавычку не закрыли
         }
-        next = lx->text[lx->pos + 1];   // c не конец строки
+        char next = lx->text[lx->pos + 1]; // c не конец строки
 
         if (c == '\\' && (next == '"' || next == '\\')) {
+            // внутри "" комбинации \" и \\ превращаются в " и \ соответственно
             add_char(lx, next);
             lx->pos += 2;
         } else if (c == '\\' && next == '\n') {
-            lx->pos += 2;            // продолжение строки, в слово ничего не идёт
+            // продолжение строки внутри кавычек: оба символа (\ и \n) просто удаляются
+            lx->pos += 2;
+            if (lx->text[lx->pos] == '\0') {
+                return LEX_INCOMPLETE;
+            }
         } else {
+            // перед любым другим символом (например, \t) слэш остаётся обычным символом
             add_char(lx, c);
             lx->pos++;
         }
     }
-    lx->pos++;                       // пропускаем вторую кавычку
+    lx->pos++; // пропускаем вторую кавычку
     return LEX_OK;
 }
 
-// \ вне кавычек
+// Обрабатывает экранирование символом '\' вне кавычек
 static lex_status read_backslash(lexer *lx) {
     char next = lx->text[lx->pos + 1];
 
     if (next == '\n') {
-        return skip_continuation(lx);
+        // сочетание \ + \n склеивает текущую строку со следующей (line continuation)
+        lx->pos += 2;
+        return (lx->text[lx->pos] == '\0') ? LEX_INCOMPLETE : LEX_OK;
     }
     if (next == '\0') {
-        add_char(lx, '\\');          // \ в самом конце строки - обычный символ
+        add_char(lx, '\\'); // \ в самом конце строки - обычный символ
         lx->pos++;
         return LEX_OK;
     }
+    // любой другой символ после '\' теряет специальное значение и добавляется буквально
     add_char(lx, next);
     lx->pos += 2;
     return LEX_OK;
 }
 
-
-// Слово из цифр (2) или {fd} перед < или > - это перенаправление
-// с номером дескриптора (2>file)
-// Кавычки не считаются: "2">file - обычное слово.
-static int is_fd_redirect(const lexer *lx, int start) {
-    const char *word = lx->text + start;
-    int len = lx->pos - start;
-    char next = lx->text[lx->pos];
-    int i;
-
-    if (next != '<' && next != '>') {
-        return 0;
-    }
-    if (word[0] == '{' && word[len - 1] == '}') {
-        return 1;
-    }
-    for (i = 0; i < len; i++) {
-        if (word[i] < '0' || word[i] > '9') {
-            return 0;
-        }
-    }
-    return 1;
-}
-
+// Собирает одно слово (склеивает обычные символы, кавычки и экранирования в единый токен)
 static lex_status read_word(lexer *lx) {
-    int start = lx->pos;
-    lex_status status = LEX_OK;
-    char c;
+    lex_status st = LEX_OK;
 
     lx->word_len = 0;
-    while (status == LEX_OK && !is_word_end(lx->text[lx->pos])) {
-        c = lx->text[lx->pos];
+    while (st == LEX_OK && !is_word_end(lx->text[lx->pos])) {
+        char c = lx->text[lx->pos];
 
         if (c == '\'') {
-            status = read_single_quote(lx);
+            st = read_single_quote(lx);
         } else if (c == '"') {
-            status = read_double_quote(lx);
+            st = read_double_quote(lx);
         } else if (c == '\\') {
-            status = read_backslash(lx);
+            st = read_backslash(lx);
         } else {
             add_char(lx, c);
             lx->pos++;
         }
     }
-    if (status != LEX_OK) {
-        return status;
+    if (st != LEX_OK) {
+        return st;
     }
-    if (is_fd_redirect(lx, start)) {
-        return LEX_LOGICAL_ERROR;
-    }
+    // даже если слово состояло из пустых кавычек "", word_len == 0 и создаётся пустой аргумент
     return add_token(lx, TOK_WORD, lx->word, lx->word_len);
-}
-
-// Комментарий: пропускаем всё до конца строки (перевод строки остаётся)
-static void skip_comment(lexer *lx) {
-    while (lx->text[lx->pos] != '\0' && lx->text[lx->pos] != '\n') {
-        lx->pos++;
-    }
-}
-
-// Разбирает всю строку, добавляя лексемы в список
-static lex_status lex_all(lexer *lx) {
-    lex_status status = LEX_OK;
-    char c;
-
-    while (status == LEX_OK) {
-        while (is_blank(lx->text[lx->pos])) {
-            lx->pos++;
-        }
-        c = lx->text[lx->pos];
-
-        if (c == '\0') {
-            break;
-        } else if (c == '#') {
-            skip_comment(lx);        // # в начале слова
-        } else if (c == '\n') {
-            status = add_operator(lx, TOK_NEWLINE, 1);
-        } else if (is_continuation(lx)) {
-            status = skip_continuation(lx);
-        } else if (is_operator_char(c)) {
-            status = read_operator(lx);
-        } else {
-            status = read_word(lx);
-        }
-    }
-    return status;
 }

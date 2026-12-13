@@ -1,8 +1,4 @@
-
-// Простые тесты лексера.
-
-// Лексемы превращаются в строку:
-// "ls | wc" даёт "[ls]|[wc]" - эту строку сравниваем с ожидаемой.
+// Модульные тесты лексического анализатора
 
 #include <stdio.h>
 #include <string.h>
@@ -11,6 +7,7 @@
 
 static int failed = 0;
 
+// Сериализует список токенов в компактную строку вида "[word]|[word]NL" для сравнения с эталоном
 static void tokens_to_string(const token *head, char *buf) {
     const token *t;
 
@@ -28,10 +25,10 @@ static void tokens_to_string(const token *head, char *buf) {
     }
 }
 
-// Строка input должна разобраться в expected
+// Проверяет успешный разбор строки input и совпадение потока токенов с expected
 static void check(const char *input, const char *expected) {
-    token *tokens;
-    char buf[500];
+    token *tokens = NULL;
+    char buf[512];
     lex_status status = lexer_run(input, &tokens);
 
     if (status != LEX_OK) {
@@ -47,32 +44,32 @@ static void check(const char *input, const char *expected) {
     tokens_free(tokens);
 }
 
-// Строка input должна дать ошибку expected
-static void check_error(const char *input, lex_status expected) {
-    token *tokens;
+// Проверяет ожидаемый статус ошибки или неполного ввода (например, LEX_INCOMPLETE)
+static void check_status(const char *input, lex_status expected) {
+    token *tokens = NULL;
     lex_status status = lexer_run(input, &tokens);
 
     if (status != expected) {
-        printf("ОШИБКА: [%s] должна давать ошибку %d, а дала %d\n",
-               input, expected, status);
+        printf("ОШИБКА: [%s] ожидали статус %d, а получили %d\n", input, expected, status);
         failed++;
     }
     tokens_free(tokens);
 }
 
 int main(void) {
-    // слова и операторы
+    // базовое разбиение на слова и операторы (правило максимального совпадения)
     check("", "");
     check("echo hello   world", "[echo][hello][world]");
     check("a|b", "[a]|[b]");
+    check("a |& b", "[a]|&[b]");
     check("a && b || c", "[a]&&[b]||[c]");
     check("a;b&c", "[a];[b]&[c]");
     check("(ls) >out", "([ls])>[out]");
-    check("cat <in >>log", "[cat]<[in]>>[log]");
+    check("cat <in >>log <>rw &>both &>>both_app", "[cat]<[in]>>[log]<>[rw]&>[both]&>>[both_app]");
     check("a &&& b", "[a]&&&[b]");
     check("a\nb", "[a]NL[b]");
 
-    // кавычки
+    // одинарные и двойные кавычки, склейка частей слова, пустые кавычки
     check("echo 'a  b'", "[echo][a  b]");
     check("echo '\\n'", "[echo][\\n]");
     check("echo \"a|b\"", "[echo][a|b]");
@@ -81,32 +78,26 @@ int main(void) {
     check("a\"b c\"d", "[ab cd]");
     check("echo ''", "[echo][]");
 
-    // обратная косая черта
+    // экранирование символом '\' и продолжение строки '\' + '\n'
     check("a\\ b", "[a b]");
     check("a\\|b", "[a|b]");
     check("echo a \\\nb", "[echo][a][b]");
 
-    // комментарии
+    // комментарии '#' (действуют только в начале слова вне кавычек)
     check("echo hi # comment", "[echo][hi]");
     check("echo a#b", "[echo][a#b]");
 
-    // >&
-    check("cmd >& file", "[cmd]>&[file]");
-
-    // строка не дописана
-    check_error("echo 'abc", LEX_LOGICAL_ERROR);
-    check_error("echo \"abc", LEX_LOGICAL_ERROR);
-    check_error("echo a \\\n", LEX_LOGICAL_ERROR);
-
-    // конструкции, которых нет
-    check_error("echo hi 2>file", LEX_LOGICAL_ERROR);
-    check_error("cat <<EOF", LEX_LOGICAL_ERROR);
-    check_error("cmd &> file", LEX_LOGICAL_ERROR);
-    check("echo 2 >file", "[echo][2]>[file]");
+    // слова с цифрами перед операторами перенаправления
+    check("echo 2>file", "[echo][2]>[file]");
     check("echo \"2\">file", "[echo][2]>[file]");
 
+    // незавершённый ввод (возвращает LEX_INCOMPLETE для запроса следующей строки)
+    check_status("echo 'abc", LEX_INCOMPLETE);
+    check_status("echo \"abc", LEX_INCOMPLETE);
+    check_status("echo a \\\n", LEX_INCOMPLETE);
+
     if (failed == 0) {
-        printf("Все тесты прошли\n");
+        printf("Все тесты лексера прошли успешно\n");
     } else {
         printf("Не прошло тестов: %d\n", failed);
     }

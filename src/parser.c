@@ -1,31 +1,31 @@
+// Модуль parser: синтаксический анализатор методом рекурсивного спуска
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
 #include "parser.h"
 
+// Внутреннее состояние парсера: указатель на текущий токен и флаги ошибок
 typedef struct {
-    const token *cur;
-    int error;
+    const token *cur; // текущий необработанный токен
+    int error;        // 1, если обнаружена синтаксическая ошибка
+    int incomplete;   // 1, если команда не закончена и требует продолжения на следующей строке
 } parser;
 
-static const token *peek(parser *p) {
-    return p->cur;
-}
+static node *parse_list(parser *p);
 
+// Возвращает текущий токен и сдвигает указатель парсера на следующий
 static const token *advance(parser *p) {
     const token *t = p->cur;
     if (p->cur) p->cur = p->cur->next;
     return t;
 }
 
-static int check(parser *p, token_type type) {
-    const token *t = peek(p);
-    if (!t) {
-        return 0;
-    }
-    return t->type == type;
-}
+// Проверяет, совпадает ли тип текущего токена с ожидаемым без сдвига указателя
+static int check(parser *p, token_type type) { return p->cur && p->cur->type == type; }
 
+// Если текущий токен имеет тип type, потребляет его и возвращает 1; иначе возвращает 0
 static int match(parser *p, token_type type) {
     if (check(p, type)) {
         advance(p);
@@ -34,74 +34,79 @@ static int match(parser *p, token_type type) {
     return 0;
 }
 
-static int expect(parser *p, token_type type) {
-    if (check(p, type)) {
-        advance(p);
-        return 1;
+// Пропускает ноль или более переводов строки (linebreak = NEWLINE*)
+static void skip_newlines(parser *p) {
+    while (match(p, TOK_NEWLINE)) {
     }
-    p->error = 1;
-    return 0;
 }
 
-// Прототипы функций грамматики
-static node *parse_list(parser *p);
-static node *parse_and_or(parser *p);
-static node *parse_pipeline(parser *p);
-static node *parse_command(parser *p);
-static node *parse_subshell(parser *p);
-static node *parse_simple(parser *p);
-static int parse_redirection(parser *p, redir **redirs_head);
+// Разбирает одно перенаправление (redirect-op WORD) и добавляет его в конец списка *head
+static int parse_redirection(parser *p, redir **head) {
+    redir_type rt;
 
-// Разбор перенаправления: ( "<" | ">" | ">>" ) , word
-static int parse_redirection(parser *p, redir **redirs_head) {
-    redir_type rtype;
+    if (match(p, TOK_LESS)) {
+        rt = REDIR_INPUT;
+    } else if (match(p, TOK_GREAT)) {
+        rt = REDIR_OUTPUT;
+    } else if (match(p, TOK_APPEND)) {
+        rt = REDIR_APPEND;
+    } else if (match(p, TOK_RDWR)) {
+        rt = REDIR_RDWR;
+    } else if (match(p, TOK_GREAT_AMP)) {
+        rt = REDIR_BOTH_OUT;
+    } else if (match(p, TOK_APPEND_AMP)) {
+        rt = REDIR_BOTH_APPEND;
+    } else {
+        return 0;
+    }
 
-    if (match(p, TOK_LESS)) rtype = REDIR_INPUT;
-    else if (match(p, TOK_GREAT)) rtype = REDIR_OUTPUT;
-    else if (match(p, TOK_APPEND)) rtype = REDIR_APPEND;
-    else return 0;
-
+    // после оператора перенаправления обязательно должно идти имя файла (TOK_WORD)
     if (!check(p, TOK_WORD)) {
         p->error = 1;
         return 0;
     }
 
-    const token *arg = advance(p);
-    redir *r = redir_create(rtype, arg->text);
+    redir *r = redir_create(rt, advance(p)->text);
 
-    // добавляем в конец списка перенаправлений
-    if (*redirs_head == NULL) {
-        *redirs_head = r;
+    // добавляем в конец списка, так как перенаправления применяются строго слева направо
+    if (!*head) {
+        *head = r;
     } else {
-        redir *curr = *redirs_head;
+        redir *curr = *head;
         while (curr->next) curr = curr->next;
         curr->next = r;
     }
     return 1;
 }
 
-// simple = { redirection } , word , { word | redirection }
+// Разбирает простую команду: simple = redirection* WORD (WORD | redirection)*
 static node *parse_simple(parser *p) {
     node *n = node_create(NODE_SIMPLE);
 
     while (p->cur && !p->error) {
+        // перенаправления могут стоять до, между и после аргументов команды
         if (parse_redirection(p, &n->redirs)) {
             continue;
         }
+        if (p->error) break;
 
         if (check(p, TOK_WORD)) {
             const token *t = advance(p);
             n->argc++;
-            n->args = realloc(n->args, sizeof(char *) * n->argc);
-            if (!n->args) exit(EXIT_FAILURE);
+            // расширяем массив указателей args через временную переменную для безопасности
+            char **tmp = (char **)realloc((void *)n->args, sizeof(char *) * (size_t)(n->argc + 1));
+            if (!tmp) exit(EXIT_FAILURE);
+            n->args = tmp;
             n->args[n->argc - 1] = strdup(t->text);
+            if (!n->args[n->argc - 1]) exit(EXIT_FAILURE);
+            n->args[n->argc] = NULL;
         } else {
             break;
         }
     }
 
-    // простая команда должна содержать хотя бы одно слово
-    if (n->argc == 0) {
+    // простая команда должна содержать хотя бы одно слово (имя команды)
+    if (p->error || n->argc == 0) {
         p->error = 1;
         node_free(n);
         return NULL;
@@ -110,25 +115,43 @@ static node *parse_simple(parser *p) {
     return n;
 }
 
-// subshell = "(" , list , ")" , { redirection }
+// Разбирает подоболочку: subshell = "(" linebreak list ")" redirection*
 static node *parse_subshell(parser *p) {
-    expect(p, TOK_LPAREN);
+    advance(p); // потребляем открывающую скобку '('
+    skip_newlines(p);
+    if (!p->cur) {
+        // ввод оборвался сразу после '(' - запрашиваем продолжение на следующей строке
+        p->incomplete = 1;
+        return NULL;
+    }
     node *body = parse_list(p);
-    expect(p, TOK_RPAREN);
+    if (!body) return NULL;
 
-    if (p->error) {
+    skip_newlines(p);
+    if (!p->cur) {
+        // скобка '(' ещё не закрыта - команда продолжается на следующей строке
+        p->incomplete = 1;
         node_free(body);
         return NULL;
     }
-
+    if (!match(p, TOK_RPAREN)) {
+        p->error = 1;
+        node_free(body);
+        return NULL;
+    }
     node *n = node_create(NODE_SUBSHELL);
     n->body = body;
-
-    while (parse_redirection(p, &n->redirs));
+    // после закрывающей скобки ')' могут идти общие перенаправления для всей подоболочки
+    while (parse_redirection(p, &n->redirs)) {
+    }
+    if (p->error) {
+        node_free(n);
+        return NULL;
+    }
     return n;
 }
 
-// command = simple | subshell
+// Разбирает базовую единицу команды: command = simple | subshell
 static node *parse_command(parser *p) {
     if (check(p, TOK_LPAREN)) {
         return parse_subshell(p);
@@ -136,19 +159,26 @@ static node *parse_command(parser *p) {
     return parse_simple(p);
 }
 
-// pipeline = command , { "|" , command }
+// Разбирает конвейер с левой ассоциативностью: pipeline = command (("|" | "|&") linebreak command)*
 static node *parse_pipeline(parser *p) {
     node *left = parse_command(p);
     if (!left) return NULL;
 
-    while (match(p, TOK_PIPE)) {
+    while (check(p, TOK_PIPE) || check(p, TOK_PIPE_AMP)) {
+        token_type op = advance(p)->type;
+        skip_newlines(p); // после '|' или '|&' разрешены переводы строки (многострочный конвейер)
+        if (!p->cur) {
+            p->incomplete = 1;
+            node_free(left);
+            return NULL;
+        }
         node *right = parse_command(p);
         if (!right) {
             node_free(left);
             return NULL;
         }
         node *parent = node_create(NODE_PIPELINE);
-        parent->op = TOK_PIPE;
+        parent->op = op;
         parent->left = left;
         parent->right = right;
         left = parent;
@@ -156,13 +186,19 @@ static node *parse_pipeline(parser *p) {
     return left;
 }
 
-// and_or = pipeline , { ( "&&" | "||" ) , pipeline }
+// Разбирает логические списки && и || (одинаковый приоритет, левая ассоциативность)
 static node *parse_and_or(parser *p) {
     node *left = parse_pipeline(p);
     if (!left) return NULL;
 
     while (check(p, TOK_AND) || check(p, TOK_OR)) {
         token_type op = advance(p)->type;
+        skip_newlines(p); // после '&&' или '||' допускается перенос команды на следующую строку
+        if (!p->cur) {
+            p->incomplete = 1;
+            node_free(left);
+            return NULL;
+        }
         node *right = parse_pipeline(p);
         if (!right) {
             node_free(left);
@@ -177,51 +213,80 @@ static node *parse_and_or(parser *p) {
     return left;
 }
 
-// list = and_or , { ( ";" | "&" ) , [ and_or ] }
+// Проверяет, может ли токен t начинать следующую команду (and-or) в списке
+static int is_cmd_start(const token *t) {
+    if (!t) return 0;
+    return t->type == TOK_WORD || t->type == TOK_LPAREN || t->type == TOK_LESS ||
+           t->type == TOK_GREAT || t->type == TOK_APPEND || t->type == TOK_RDWR ||
+           t->type == TOK_GREAT_AMP || t->type == TOK_APPEND_AMP;
+}
+
+// Разбирает список команд: list = and-or ((";" | "&" | NEWLINE) and-or?)*
 static node *parse_list(parser *p) {
     node *left = parse_and_or(p);
     if (!left) return NULL;
 
     while (check(p, TOK_SEMI) || check(p, TOK_AMP) || check(p, TOK_NEWLINE)) {
         token_type op = advance(p)->type;
-
-        // перенос строки заменяем на ';'
-        if (op == TOK_NEWLINE) op = TOK_SEMI;
-
-        // проверяем, есть ли правая часть
-        if (p->cur && !check(p, TOK_RPAREN)) {
-            node *right = parse_and_or(p);
-            if (right) {
-                node *parent = node_create(NODE_LIST);
-                parent->op = op;
-                parent->left = left;
-                parent->right = right;
-                left = parent;
-                continue;
-            }
+        if (op == TOK_NEWLINE) {
+            skip_newlines(p);
+            // перевод строки внутри списка эквивалентен ';', если за ним идёт новая команда
+            if (!is_cmd_start(p->cur)) break;
+            op = TOK_SEMI;
+        } else {
+            skip_newlines(p);
         }
 
-        // последний ';' или '&' без команды справа
-        node *parent = node_create(NODE_LIST);
-        parent->op = op;
-        parent->left = left;
-        parent->right = NULL;
-        left = parent;
+        if (is_cmd_start(p->cur)) {
+            node *right = parse_and_or(p);
+            if (!right) {
+                node_free(left);
+                return NULL;
+            }
+            node *parent = node_create(NODE_LIST);
+            parent->op = op;
+            parent->left = left;
+            parent->right = right;
+            left = parent;
+        } else {
+            // завершающий '&' в конце списка (например, "sleep 5 &" или "a & b &")
+            if (op == TOK_AMP) {
+                if (left->type == NODE_LIST && left->right != NULL) {
+                    // в конструкции "a & b &" второй '&' относится только к последней команде b
+                    node *wrap = node_create(NODE_LIST);
+                    wrap->op = TOK_AMP;
+                    wrap->left = left->right;
+                    left->right = wrap;
+                } else {
+                    node *parent = node_create(NODE_LIST);
+                    parent->op = TOK_AMP;
+                    parent->left = left;
+                    left = parent;
+                }
+            }
+            break;
+        }
     }
     return left;
 }
 
+// Точка входа парсера: разбирает input = linebreak list? и проверяет, что все токены потреблены
+parse_status parse(const token *tokens, node **result) {
+    *result = NULL;
+    parser p = {.cur = tokens};
+    skip_newlines(&p);
+    if (!p.cur) return PARSE_OK; // пустая строка или строка из одного комментария
 
-node *parse(const token *tokens) {
-    if (!tokens) return NULL;
-
-    parser p = { .cur = tokens, .error = 0 };
     node *ast = parse_list(&p);
-
-    if (p.error || p.cur != NULL) { // если не все токены были разобраны
+    if (p.incomplete) {
         node_free(ast);
-        return NULL;
+        return PARSE_INCOMPLETE;
     }
-
-    return ast;
+    // если осталась лишняя закрывающая скобка ')' или двойной оператор ';;', p.cur != NULL
+    if (p.error || !ast || p.cur != NULL) {
+        node_free(ast);
+        return PARSE_ERROR;
+    }
+    *result = ast;
+    return PARSE_OK;
 }
