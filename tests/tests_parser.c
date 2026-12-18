@@ -17,49 +17,55 @@ static const char *redir_op(redir_type t) {
     return "&>>";
 }
 
+// Безопасно дописывает строку s в конец буфера buf с учётом его ёмкости cap
+static void append_str(char *buf, size_t cap, const char *s) {
+    size_t len = strlen(buf);
+    if (len < cap) snprintf(buf + len, cap - len, "%s", s);
+}
+
 // Дописывает список перенаправлений в строковое представление AST
-static void redirs_to_string(const redir *r, char *buf) {
+static void redirs_to_string(const redir *r, char *buf, size_t cap) {
     for (; r != NULL; r = r->next) {
-        strcat(buf, redir_op(r->type));
-        strcat(buf, r->filename);
+        append_str(buf, cap, redir_op(r->type));
+        append_str(buf, cap, r->filename);
     }
 }
 
 // Сериализует дерево команд AST в компактную строку для сравнения с эталоном
-static void ast_to_string(const node *n, char *buf) {
+static void ast_to_string(const node *n, char *buf, size_t cap) {
     if (n == NULL) return;
 
     if (n->type == NODE_SIMPLE) {
-        strcat(buf, "[");
+        append_str(buf, cap, "[");
         for (int i = 0; i < n->argc; i++) {
-            if (i > 0) strcat(buf, " ");
-            strcat(buf, n->args[i]);
+            if (i > 0) append_str(buf, cap, " ");
+            append_str(buf, cap, n->args[i]);
         }
-        redirs_to_string(n->redirs, buf);
-        strcat(buf, "]");
+        redirs_to_string(n->redirs, buf, cap);
+        append_str(buf, cap, "]");
     } else if (n->type == NODE_SUBSHELL) {
-        strcat(buf, "(");
-        ast_to_string(n->body, buf);
-        strcat(buf, ")");
-        redirs_to_string(n->redirs, buf);
+        append_str(buf, cap, "(");
+        ast_to_string(n->body, buf, cap);
+        append_str(buf, cap, ")");
+        redirs_to_string(n->redirs, buf, cap);
     } else if (n->type == NODE_PIPELINE) {
-        strcat(buf, "{");
-        ast_to_string(n->left, buf);
-        strcat(buf, (n->op == TOK_PIPE_AMP) ? "|&" : "|");
-        ast_to_string(n->right, buf);
-        strcat(buf, "}");
+        append_str(buf, cap, "{");
+        ast_to_string(n->left, buf, cap);
+        append_str(buf, cap, (n->op == TOK_PIPE_AMP) ? "|&" : "|");
+        ast_to_string(n->right, buf, cap);
+        append_str(buf, cap, "}");
     } else if (n->type == NODE_AND_OR) {
-        strcat(buf, "{");
-        ast_to_string(n->left, buf);
-        strcat(buf, (n->op == TOK_AND) ? "&&" : "||");
-        ast_to_string(n->right, buf);
-        strcat(buf, "}");
+        append_str(buf, cap, "{");
+        ast_to_string(n->left, buf, cap);
+        append_str(buf, cap, (n->op == TOK_AND) ? "&&" : "||");
+        ast_to_string(n->right, buf, cap);
+        append_str(buf, cap, "}");
     } else if (n->type == NODE_LIST) {
-        strcat(buf, "{");
-        ast_to_string(n->left, buf);
-        strcat(buf, (n->op == TOK_AMP) ? "&" : ";");
-        if (n->right != NULL) ast_to_string(n->right, buf);
-        strcat(buf, "}");
+        append_str(buf, cap, "{");
+        ast_to_string(n->left, buf, cap);
+        append_str(buf, cap, (n->op == TOK_AMP) ? "&" : ";");
+        if (n->right != NULL) ast_to_string(n->right, buf, cap);
+        append_str(buf, cap, "}");
     }
 }
 
@@ -82,7 +88,7 @@ static void check(const char *input, const char *expected) {
         failed++;
         return;
     }
-    ast_to_string(ast, buf);
+    ast_to_string(ast, buf, sizeof(buf));
     if (strcmp(buf, expected) != 0) {
         printf("ОШИБКА: [%s]\n  ожидали:    %s\n  получили: %s\n", input, expected, buf);
         failed++;

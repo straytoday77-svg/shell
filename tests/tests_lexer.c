@@ -7,20 +7,25 @@
 
 static int failed = 0;
 
-// Сериализует список токенов в компактную строку вида "[word]|[word]NL" для сравнения с эталоном
-static void tokens_to_string(const token *head, char *buf) {
-    const token *t;
+// Безопасно дописывает строку s в конец буфера buf с учётом его ёмкости cap
+static void append_str(char *buf, size_t cap, const char *s) {
+    size_t len = strlen(buf);
+    if (len < cap) snprintf(buf + len, cap - len, "%s", s);
+}
 
+// Сериализует список токенов в компактную строку вида "[word]|[word]NL" для сравнения с эталоном
+static void tokens_to_string(const token *head, char *buf, size_t cap) {
+    if (cap == 0) return;
     buf[0] = '\0';
-    for (t = head; t != NULL; t = t->next) {
+    for (const token *t = head; t != NULL; t = t->next) {
         if (t->type == TOK_WORD) {
-            strcat(buf, "[");
-            strcat(buf, t->text);
-            strcat(buf, "]");
+            append_str(buf, cap, "[");
+            append_str(buf, cap, t->text);
+            append_str(buf, cap, "]");
         } else if (t->type == TOK_NEWLINE) {
-            strcat(buf, "NL");
+            append_str(buf, cap, "NL");
         } else {
-            strcat(buf, t->text);
+            append_str(buf, cap, t->text);
         }
     }
 }
@@ -36,7 +41,7 @@ static void check(const char *input, const char *expected) {
         failed++;
         return;
     }
-    tokens_to_string(tokens, buf);
+    tokens_to_string(tokens, buf, sizeof(buf));
     if (strcmp(buf, expected) != 0) {
         printf("ОШИБКА: [%s]\n  ожидали:    %s\n  получили: %s\n", input, expected, buf);
         failed++;

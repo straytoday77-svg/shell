@@ -2,4 +2,6 @@
 mysh
 tests_lexer
 tests_parser
+tests_exec
+tests_terminal
 *.o

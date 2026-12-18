@@ -100,16 +100,20 @@ for flag in --dump-tokens --dump-ast; do
     fi
 done
 
-# 6. Проверка утечек памяти и дескрипторов через valgrind
+# 6. Проверка утечек памяти и дескрипторов (>= 3) через valgrind
 if command -v valgrind >/dev/null 2>&1; then
-    valgrind --leak-check=full --error-exitcode=42 --track-fds=yes \
-        "$MYSH" -c 'echo a | cat > vg.out; (echo b && echo c)' >/dev/null 2>&1
-    if [ $? -ne 0 ]; then
+    VG_LOG="$TMPDIR/valgrind.log"
+    valgrind --leak-check=full --error-exitcode=42 \
+        "$MYSH" -c 'echo a | cat > vg.out; (echo b && echo c)' >/dev/null 2>"$VG_LOG"
+    vg_rc=$?
+    valgrind --track-fds=yes \
+        "$MYSH" -c 'echo a | cat > vg.out; (echo b && echo c)' >/dev/null 2>>"$VG_LOG"
+    if [ "$vg_rc" -ne 0 ] || grep -qE 'Open file descriptor ([3-9]|[1-9][0-9]+):' "$VG_LOG"; then
         echo "ОШИБКА [valgrind]: обнаружены утечки памяти или дескрипторов"
+        cat "$VG_LOG"
         FAILED=$((FAILED + 1))
     fi
 fi
-
 if [ "$FAILED" -eq 0 ]; then
     echo "Все интеграционные тесты прошли успешно"
 fi
