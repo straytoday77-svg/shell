@@ -64,6 +64,8 @@ void node_dump(const node *n, int indent) {
     if (!n) return;
 
     for (int i = 0; i < indent; i++) printf("  ");
+    if (n->timed) printf("TIME ");
+    if (n->negate) printf("NOT ");
 
     if (n->type == NODE_SIMPLE) {
         printf("SIMPLE:");
@@ -73,6 +75,9 @@ void node_dump(const node *n, int indent) {
         printf("\n");
     } else if (n->type == NODE_SUBSHELL) {
         printf("SUBSHELL:\n");
+        node_dump(n->body, indent + 1);
+    } else if (n->type == NODE_GROUP) {
+        printf("GROUP:\n");
         node_dump(n->body, indent + 1);
     } else if (n->type == NODE_PIPELINE) {
         printf("PIPELINE (%s):\n", (n->op == TOK_PIPE_AMP) ? "|&" : "|");
@@ -93,6 +98,9 @@ void node_dump(const node *n, int indent) {
 void node_to_buf(const node *n, char *buf, int max_len) {
     if (!n || max_len <= 1) return;
     int len = (int)strlen(buf);
+    if (n->timed) len += snprintf(buf + len, (size_t)(max_len - len), "time ");
+    if (n->negate) len += snprintf(buf + len, (size_t)(max_len - len), "! ");
+    if (len >= max_len - 1) return;
 
     if (n->type == NODE_SIMPLE) {
         for (int i = 0; i < n->argc; i++) {
@@ -104,6 +112,11 @@ void node_to_buf(const node *n, char *buf, int max_len) {
         node_to_buf(n->body, buf, max_len);
         len = (int)strlen(buf);
         snprintf(buf + len, (size_t)(max_len - len), " )");
+    } else if (n->type == NODE_GROUP) {
+        snprintf(buf + len, (size_t)(max_len - len), "{ ");
+        node_to_buf(n->body, buf, max_len);
+        len = (int)strlen(buf);
+        snprintf(buf + len, (size_t)(max_len - len), "; }");
     } else if (n->type == NODE_PIPELINE) {
         node_to_buf(n->left, buf, max_len);
         len = (int)strlen(buf);

@@ -49,9 +49,9 @@ tidy:
 	clang-tidy -header-filter='src/' $(SRCS) $(TEST_SRCS) -- $(CFLAGS)
 
 debug: $(SRCS)
-	$(CC) $(CFLAGS) $(DEBUG_FLAGS) $(SRCS) -o mysh
+	$(CC) $(CFLAGS) $(DEBUG_FLAGS) $(SRCS) -o mysh_debug
 
 clean:
-	rm -f mysh tests_lexer tests_parser tests_exec tests_terminal *.o
+	rm -f mysh mysh_debug tests_lexer tests_parser tests_exec tests_terminal *.o
 
 .PHONY: all debug test format format-fix tidy clean

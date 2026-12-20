@@ -8,9 +8,10 @@
 
 // Внутреннее состояние парсера: указатель на текущий токен и флаги ошибок
 typedef struct {
-    const token *cur; // текущий необработанный токен
-    int error;        // 1, если обнаружена синтаксическая ошибка
-    int incomplete;   // 1, если команда не закончена и требует продолжения на следующей строке
+    const token *cur;     // текущий необработанный токен
+    token_type prev_type; // тип прошлого токена (проверка ';'/'\n' перед '}')
+    int error;            // 1, если обнаружена синтаксическая ошибка
+    int incomplete;       // 1, если команда не закончена и требует продолжения на следующей строке
 } parser;
 
 static node *parse_list(parser *p);
@@ -18,8 +19,16 @@ static node *parse_list(parser *p);
 // Возвращает текущий токен и сдвигает указатель парсера на следующий
 static const token *advance(parser *p) {
     const token *t = p->cur;
-    if (p->cur) p->cur = p->cur->next;
+    if (p->cur) {
+        p->prev_type = p->cur->type;
+        p->cur = p->cur->next;
+    }
     return t;
+}
+
+// Проверяет, что токен является зарезервированным словом word без кавычек и экранирования
+static int is_reserved(const token *t, const char *word) {
+    return t && t->type == TOK_WORD && !t->quoted && strcmp(t->text, word) == 0;
 }
 
 // Проверяет, совпадает ли тип текущего токена с ожидаемым без сдвига указателя
@@ -91,6 +100,8 @@ static node *parse_simple(parser *p) {
         if (p->error) break;
 
         if (check(p, TOK_WORD)) {
+            // '}' в позиции команды - зарезервированное слово, не имя программы
+            if (n->argc == 0 && is_reserved(p->cur, "}")) break;
             const token *t = advance(p);
             n->argc++;
             // расширяем массив указателей args через временную переменную для безопасности
@@ -151,22 +162,73 @@ static node *parse_subshell(parser *p) {
     return n;
 }
 
-// Разбирает базовую единицу команды: command = simple | subshell
+// Разбирает группу команд в текущем процессе: group = "{" linebreak list "}" redirection*
+static node *parse_group(parser *p) {
+    advance(p); // потребляем '{'
+    skip_newlines(p);
+    if (!p->cur) {
+        p->incomplete = 1;
+        return NULL;
+    }
+    node *body = parse_list(p);
+    if (!body) return NULL;
+
+    skip_newlines(p);
+    if (!p->cur) {
+        p->incomplete = 1;
+        node_free(body);
+        return NULL;
+    }
+    // перед '}' обязателен разделитель ';', '&' или перевод строки
+    if (!is_reserved(p->cur, "}") ||
+        (p->prev_type != TOK_SEMI && p->prev_type != TOK_NEWLINE && p->prev_type != TOK_AMP)) {
+        p->error = 1;
+        node_free(body);
+        return NULL;
+    }
+    advance(p); // потребляем '}'
+
+    node *n = node_create(NODE_GROUP);
+    n->body = body;
+    while (parse_redirection(p, &n->redirs)) {
+    }
+    if (p->error) {
+        node_free(n);
+        return NULL;
+    }
+    return n;
+}
+
+// Разбирает базовую единицу команды: command = simple | subshell | group
 static node *parse_command(parser *p) {
     if (check(p, TOK_LPAREN)) {
         return parse_subshell(p);
     }
+    if (is_reserved(p->cur, "{")) {
+        return parse_group(p);
+    }
     return parse_simple(p);
 }
 
-// Разбирает конвейер с левой ассоциативностью: pipeline = command (("|" | "|&") linebreak command)*
+// Разбирает конвейер: pipeline = "time"? "!"? command (("|" | "|&") linebreak command)*
 static node *parse_pipeline(parser *p) {
+    int timed = 0;
+    int negate = 0;
+    if (is_reserved(p->cur, "time")) {
+        advance(p);
+        timed = 1;
+    }
+    if (is_reserved(p->cur, "!")) {
+        advance(p);
+        negate = 1;
+    }
+
     node *left = parse_command(p);
     if (!left) return NULL;
 
     while (check(p, TOK_PIPE) || check(p, TOK_PIPE_AMP)) {
         token_type op = advance(p)->type;
-        skip_newlines(p); // после '|' или '|&' разрешены переводы строки (многострочный конвейер)
+        skip_newlines(p);
         if (!p->cur) {
             p->incomplete = 1;
             node_free(left);
@@ -183,6 +245,8 @@ static node *parse_pipeline(parser *p) {
         parent->right = right;
         left = parent;
     }
+    left->timed = timed;
+    left->negate = negate;
     return left;
 }
 
@@ -213,9 +277,9 @@ static node *parse_and_or(parser *p) {
     return left;
 }
 
-// Проверяет, может ли токен t начинать следующую команду (and-or) в списке
+// В is_cmd_start запрещаем '}' как начало следующей команды в списке:
 static int is_cmd_start(const token *t) {
-    if (!t) return 0;
+    if (!t || is_reserved(t, "}")) return 0;
     return t->type == TOK_WORD || t->type == TOK_LPAREN || t->type == TOK_LESS ||
            t->type == TOK_GREAT || t->type == TOK_APPEND || t->type == TOK_RDWR ||
            t->type == TOK_GREAT_AMP || t->type == TOK_APPEND_AMP;

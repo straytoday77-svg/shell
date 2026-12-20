@@ -27,6 +27,7 @@ typedef enum {
 typedef struct token {
     token_type type;    // тип лексемы
     char *text;         // динамически выделенная строка со значением токена
+    int quoted;         // 1, если в слове были кавычки или экранирование '\'
     struct token *next; // указатель на следующий токен в списке (NULL в конце)
 } token;
 

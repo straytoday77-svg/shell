@@ -4,7 +4,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "builtins.h"
@@ -18,6 +20,10 @@ static int exec_pipeline(const node *n, int bg, int last_status);
 static int exec_subshell(const node *n, int bg, int last_status);
 static void restore_fds(int in, int out, int err);
 static void run_external(const node *n);
+static int exec_node(const node *n, int last_status, int *should_exit, int *exit_code);
+static int exec_group(const node *n, int last_status, int *should_exit, int *exit_code);
+static void print_time_report(const struct timespec *t0, const struct timespec *t1,
+                              const struct rusage *r0, const struct rusage *r1);
 
 // Формирует NULL-терминированный массив argv и заменяет образ дочернего процесса через execvp
 static void run_external(const node *n) {
@@ -51,12 +57,54 @@ static void restore_fds(int in, int out, int err) {
     }
 }
 
-// Главный рекурсивный диспетчер обхода дерева команд AST
+// Печатает строку времени в формате bash: <label>\t<m>m<s>.<ms>s
+static void print_time_line(const char *label, long long ms) {
+    if (ms < 0) ms = 0;
+    fprintf(stderr, "%s\t%lldm%lld.%03llds\n", label, ms / 60000, (ms % 60000) / 1000, ms % 1000);
+}
+
+// Печатает реальное и суммарное процессорное время (user/sys) всех завершённых потомков
+static void print_time_report(const struct timespec *t0, const struct timespec *t1,
+                              const struct rusage *r0, const struct rusage *r1) {
+    long long real_ms =
+        ((long long)(t1->tv_sec - t0->tv_sec) * 1000) + ((t1->tv_nsec - t0->tv_nsec) / 1000000);
+    long long user_ms = ((long long)(r1->ru_utime.tv_sec - r0->ru_utime.tv_sec) * 1000) +
+                        ((r1->ru_utime.tv_usec - r0->ru_utime.tv_usec) / 1000);
+    long long sys_ms = ((long long)(r1->ru_stime.tv_sec - r0->ru_stime.tv_sec) * 1000) +
+                       ((r1->ru_stime.tv_usec - r0->ru_stime.tv_usec) / 1000);
+    print_time_line("real", real_ms);
+    print_time_line("user", user_ms);
+    print_time_line("sys", sys_ms);
+}
+
+// Главный рекурсивный диспетчер обхода дерева команд AST (учитывает time и !)
 int exec_ast(const node *n, int last_status, int *should_exit, int *exit_code) {
     if (!n) return last_status;
+
+    struct timespec t0 = {0}, t1 = {0};
+    struct rusage r0 = {0}, r1 = {0};
+    if (n->timed) {
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        getrusage(RUSAGE_CHILDREN, &r0);
+    }
+
+    int st = exec_node(n, last_status, should_exit, exit_code);
+    if (n->negate) st = (st == 0) ? 1 : 0;
+
+    if (n->timed) {
+        getrusage(RUSAGE_CHILDREN, &r1);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        print_time_report(&t0, &t1, &r0, &r1);
+    }
+    return st;
+}
+
+// Выполняет один узел AST без обработки обёрток time и !
+static int exec_node(const node *n, int last_status, int *should_exit, int *exit_code) {
     if (n->type == NODE_SIMPLE) return exec_simple(n, 0, last_status, should_exit, exit_code);
     if (n->type == NODE_PIPELINE) return exec_pipeline(n, 0, last_status);
     if (n->type == NODE_SUBSHELL) return exec_subshell(n, 0, last_status);
+    if (n->type == NODE_GROUP) return exec_group(n, last_status, should_exit, exit_code);
 
     // условные операторы && и || с вычислением
     if (n->type == NODE_AND_OR) {
@@ -71,11 +119,12 @@ int exec_ast(const node *n, int last_status, int *should_exit, int *exit_code) {
     if (n->type == NODE_LIST) {
         int st = 0;
         if (n->op == TOK_AMP) {
-            if (n->left->type == NODE_SIMPLE && !is_builtin(n->left->args[0])) {
+            if (n->left->type == NODE_SIMPLE && !is_builtin(n->left->args[0]) && !n->left->timed &&
+                !n->left->negate) {
                 st = exec_simple(n->left, 1, last_status, should_exit, exit_code);
-            } else if (n->left->type == NODE_PIPELINE) {
+            } else if (n->left->type == NODE_PIPELINE && !n->left->timed && !n->left->negate) {
                 st = exec_pipeline(n->left, 1, last_status);
-            } else if (n->left->type == NODE_SUBSHELL) {
+            } else if (n->left->type == NODE_SUBSHELL && !n->left->timed && !n->left->negate) {
                 st = exec_subshell(n->left, 1, last_status);
             } else {
                 // составной элемент списка в фоне (например, "a && b &") идёт в отдельном потомке
@@ -290,4 +339,25 @@ static int exec_subshell(const node *n, int bg, int last_status) {
     node_to_buf(n, cmd, sizeof(cmd));
     int id = jobs_add(pid, &pid, 1, cmd, bg);
     return bg ? 0 : jobs_wait_fg(id);
+}
+
+// Выполняет группу команд { список; } в текущем процессе с сохранением и восстановлением fd
+static int exec_group(const node *n, int last_status, int *should_exit, int *exit_code) {
+    if (!n->redirs) {
+        return exec_ast(n->body, last_status, should_exit, exit_code);
+    }
+    int in = dup(STDIN_FILENO);
+    int out = dup(STDOUT_FILENO);
+    int err = dup(STDERR_FILENO);
+    if (in < 0 || out < 0 || err < 0) {
+        restore_fds(in, out, err);
+        fprintf(stderr, "mysh: dup: %s\n", strerror(errno));
+        return 1;
+    }
+    int st = 1;
+    if (apply_redirs(n->redirs) == 0) {
+        st = exec_ast(n->body, last_status, should_exit, exit_code);
+    }
+    restore_fds(in, out, err);
+    return st;
 }

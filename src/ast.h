@@ -26,6 +26,7 @@ typedef struct redir {
 typedef enum {
     NODE_SIMPLE,   // простая команда: имя, аргументы и список перенаправлений
     NODE_SUBSHELL, // подоболочка: ( список ) с возможными перенаправлениями
+    NODE_GROUP,    // группа команд: { список; } (выполняется в текущем процессе)
     NODE_PIPELINE, // конвейер: left | right или left |& right
     NODE_AND_OR,   // условное выполнение: left && right или left || right
     NODE_LIST      // список команд: left ; right или фоновый запуск left & right
@@ -37,10 +38,12 @@ typedef struct node {
     char **args;        // массив аргументов для NODE_SIMPLE (args[0] - имя команды)
     int argc;           // количество элементов в args
     redir *redirs;      // список перенаправлений (для NODE_SIMPLE и NODE_SUBSHELL)
-    struct node *body;  // внутренний список команд для подоболочки NODE_SUBSHELL
+    struct node *body;  // внутренний список команд для NODE_SUBSHELL и NODE_GROUP
     struct node *left;  // левое поддерево для бинарных узлов (PIPELINE, AND_OR, LIST)
     struct node *right; // правое поддерево для бинарных узлов
     token_type op;      // оператор узла (TOK_PIPE, TOK_AND, TOK_OR, TOK_SEMI, TOK_AMP и др)
+    int negate;         // 1, если перед конвейером стояло ! (инверсия кода возврата)
+    int timed;          // 1, если перед конвейером стояло time (замер времени)
 } node;
 
 // Функции для работы с AST

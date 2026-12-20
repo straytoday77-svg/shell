@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -15,10 +16,141 @@ static int exit_warned = 0;
 
 // Проверяет, является ли команда встроенной в интерпретатор
 int is_builtin(const char *cmd) {
-    const char *list[] = {"cd",   "pwd", "echo", "help", "exit", "exec",   "umask",
-                          "jobs", "fg",  "bg",   "kill", "wait", "disown", NULL};
+    const char *list[] = {"cd", "pwd", "echo", "help", "exit",   "exec", "umask",  "jobs",
+                          "fg", "bg",  "kill", "wait", "disown", "test", "ulimit", NULL};
     for (int i = 0; list[i]; i++) {
         if (strcmp(cmd, list[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+// Разбирает 64-битное целое со знаком для числовых операторов команды test
+static int parse_int64(const char *s, long long *out) {
+    if (!s || *s == '\0') return 0;
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') return 0;
+    *out = v;
+    return 1;
+}
+
+// Проверяет, является ли строка бинарным оператором команды test
+static int is_test_binop(const char *op) {
+    return strcmp(op, "=") == 0 || strcmp(op, "!=") == 0 || strcmp(op, "-eq") == 0 ||
+           strcmp(op, "-ne") == 0 || strcmp(op, "-lt") == 0 || strcmp(op, "-le") == 0 ||
+           strcmp(op, "-gt") == 0 || strcmp(op, "-ge") == 0;
+}
+
+// Вычисляет выражение команды test: возвращает 0 (истина), 1 (ложь) или 2 (ошибка)
+static int eval_test(int argc, char **argv) {
+    if (argc == 0) return 1;
+    if (argc == 1) return (argv[0][0] != '\0') ? 0 : 1;
+
+    // при 3 аргументах бинарный оператор имеет приоритет над унарным '!' (например, test ! = !)
+    if (argc == 3 && is_test_binop(argv[1])) {
+        const char *lhs = argv[0];
+        const char *op = argv[1];
+        const char *rhs = argv[2];
+        if (strcmp(op, "=") == 0) return (strcmp(lhs, rhs) == 0) ? 0 : 1;
+        if (strcmp(op, "!=") == 0) return (strcmp(lhs, rhs) != 0) ? 0 : 1;
+
+        long long a = 0, b = 0;
+        if (!parse_int64(lhs, &a) || !parse_int64(rhs, &b)) {
+            fprintf(stderr, "mysh: test: ожидалось целое число\n");
+            return 2;
+        }
+        if (strcmp(op, "-eq") == 0) return (a == b) ? 0 : 1;
+        if (strcmp(op, "-ne") == 0) return (a != b) ? 0 : 1;
+        if (strcmp(op, "-lt") == 0) return (a < b) ? 0 : 1;
+        if (strcmp(op, "-le") == 0) return (a <= b) ? 0 : 1;
+        if (strcmp(op, "-gt") == 0) return (a > b) ? 0 : 1;
+        return (a >= b) ? 0 : 1;
+    }
+
+    if (strcmp(argv[0], "!") == 0) {
+        int r = eval_test(argc - 1, argv + 1);
+        if (r == 2) return 2;
+        return (r == 0) ? 1 : 0;
+    }
+
+    if (argc == 2) {
+        const char *op = argv[0];
+        const char *arg = argv[1];
+        struct stat st;
+        if (strcmp(op, "-z") == 0) return (arg[0] == '\0') ? 0 : 1;
+        if (strcmp(op, "-n") == 0) return (arg[0] != '\0') ? 0 : 1;
+        if (strcmp(op, "-e") == 0) return (stat(arg, &st) == 0) ? 0 : 1;
+        if (strcmp(op, "-f") == 0) return (stat(arg, &st) == 0 && S_ISREG(st.st_mode)) ? 0 : 1;
+        if (strcmp(op, "-d") == 0) return (stat(arg, &st) == 0 && S_ISDIR(st.st_mode)) ? 0 : 1;
+        if (strcmp(op, "-r") == 0) return (access(arg, R_OK) == 0) ? 0 : 1;
+        if (strcmp(op, "-w") == 0) return (access(arg, W_OK) == 0) ? 0 : 1;
+        if (strcmp(op, "-x") == 0) return (access(arg, X_OK) == 0) ? 0 : 1;
+        fprintf(stderr, "mysh: test: неизвестный оператор: %s\n", op);
+        return 2;
+    }
+
+    fprintf(stderr, "mysh: test: ошибка в выражении\n");
+    return 2;
+}
+
+// Встроенная команда ulimit (-n | -t | -v) [значение]
+static int cmd_ulimit(int argc, char **argv) {
+    if (argc < 2 || argc > 3) {
+        fprintf(stderr, "mysh: ulimit: использование: ulimit (-n|-t|-v) [значение]\n");
+        return 1;
+    }
+    int res = 0;
+    unsigned long long scale = 1;
+    if (strcmp(argv[1], "-n") == 0) {
+        res = RLIMIT_NOFILE;
+    } else if (strcmp(argv[1], "-t") == 0) {
+        res = RLIMIT_CPU;
+    } else if (strcmp(argv[1], "-v") == 0) {
+        res = RLIMIT_AS;
+        scale = 1024; // значение задаётся и выводится в КиБ
+    } else {
+        fprintf(stderr, "mysh: ulimit: неизвестная опция: %s\n", argv[1]);
+        return 1;
+    }
+
+    struct rlimit rl;
+    if (argc == 2) {
+        if (getrlimit(res, &rl) < 0) {
+            fprintf(stderr, "mysh: ulimit: %s\n", strerror(errno));
+            return 1;
+        }
+        if (rl.rlim_cur == RLIM_INFINITY) {
+            printf("unlimited\n");
+        } else {
+            printf("%llu\n", (unsigned long long)(rl.rlim_cur / scale));
+        }
+        return 0;
+    }
+
+    if (strcmp(argv[2], "unlimited") == 0) {
+        rl.rlim_cur = RLIM_INFINITY;
+        rl.rlim_max = RLIM_INFINITY;
+    } else {
+        const char *s = argv[2];
+        if (*s == '\0' || *s == '-') {
+            fprintf(stderr, "mysh: ulimit: неверное значение: %s\n", s);
+            return 1;
+        }
+        char *end = NULL;
+        errno = 0;
+        unsigned long long val = strtoull(s, &end, 10);
+        if (errno != 0 || end == s || *end != '\0' ||
+            val > (unsigned long long)RLIM_INFINITY / scale) {
+            fprintf(stderr, "mysh: ulimit: неверное значение: %s\n", s);
+            return 1;
+        }
+        rl.rlim_cur = (rlim_t)(val * scale);
+        rl.rlim_max = rl.rlim_cur;
+    }
+    if (setrlimit(res, &rl) < 0) {
+        fprintf(stderr, "mysh: ulimit: %s\n", strerror(errno));
+        return 1;
     }
     return 0;
 }
@@ -88,7 +220,9 @@ int run_builtin(const node *n, int last_status, int *should_exit, int *exit_code
                "  bg [%%n]        - продолжение остановленного задания в фоне\n"
                "  kill [-s S] id - отправка сигнала процессу или заданию\n"
                "  wait [id|%%n]   - ожидание завершения фоновых заданий\n"
-               "  disown [%%n]    - удаление задания из таблицы заданий\n");
+               "  disown [%%n]    - удаление задания из таблицы заданий\n"
+               "  test expr      - проверка условий (файлы, строки, числа)\n"
+               "  ulimit opt [v] - просмотр/установка ограничений ресурсов\n");
         return 0;
     }
 
@@ -149,5 +283,7 @@ int run_builtin(const node *n, int last_status, int *should_exit, int *exit_code
     if (strcmp(cmd, "kill") == 0) return jobs_cmd_kill(n->argc, n->args);
     if (strcmp(cmd, "wait") == 0) return jobs_cmd_wait(n->argc, n->args);
     if (strcmp(cmd, "disown") == 0) return jobs_cmd_disown(n->argc > 1 ? n->args[1] : NULL);
+    if (strcmp(cmd, "test") == 0) return eval_test(n->argc - 1, n->args + 1);
+    if (strcmp(cmd, "ulimit") == 0) return cmd_ulimit(n->argc, n->args);
     return 1;
 }

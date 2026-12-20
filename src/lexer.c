@@ -12,6 +12,7 @@ typedef struct {
     int pos;          // где мы сейчас в строке
     char *word;       // сюда собирается текущее слово
     int word_len;     // сколько символов уже в слове
+    int word_quoted;  // 1, если слово содержало кавычки или '\'
     token *head;      // первая лексема списка
     token *tail;      // последняя лексема списка
 } lexer;
@@ -20,7 +21,7 @@ typedef struct {
 static int is_blank(char c);
 static int is_operator_char(char c);
 static int is_word_end(char c);
-static lex_status add_token(lexer *lx, token_type type, const char *text, int len);
+static lex_status add_token(lexer *lx, token_type type, const char *text, int len, int quoted);
 static lex_status add_operator(lexer *lx, token_type type, int len);
 static lex_status read_operator(lexer *lx);
 static void add_char(lexer *lx, char c);
@@ -95,7 +96,7 @@ static int is_word_end(char c) {
 }
 
 // Создаёт новый токен, копирует в него len символов из text и добавляет в хвост списка
-static lex_status add_token(lexer *lx, token_type type, const char *text, int len) {
+static lex_status add_token(lexer *lx, token_type type, const char *text, int len, int quoted) {
     token *t = malloc(sizeof(token));
     if (!t) {
         return LEX_INTERNAL_ERROR;
@@ -108,6 +109,7 @@ static lex_status add_token(lexer *lx, token_type type, const char *text, int le
     memcpy(t->text, text, (size_t)len);
     t->text[len] = '\0';
     t->type = type;
+    t->quoted = quoted;
     t->next = NULL;
 
     if (!lx->tail) {
@@ -121,7 +123,7 @@ static lex_status add_token(lexer *lx, token_type type, const char *text, int le
 
 // Добавляет токен-оператор длины len и сдвигает позицию лексера pos на len символов
 static lex_status add_operator(lexer *lx, token_type type, int len) {
-    lex_status st = add_token(lx, type, lx->text + lx->pos, len);
+    lex_status st = add_token(lx, type, lx->text + lx->pos, len, 0);
     lx->pos += len;
     return st;
 }
@@ -253,14 +255,18 @@ static lex_status read_word(lexer *lx) {
     lex_status st = LEX_OK;
 
     lx->word_len = 0;
+    lx->word_quoted = 0;
     while (st == LEX_OK && !is_word_end(lx->text[lx->pos])) {
         char c = lx->text[lx->pos];
 
         if (c == '\'') {
+            lx->word_quoted = 1;
             st = read_single_quote(lx);
         } else if (c == '"') {
+            lx->word_quoted = 1;
             st = read_double_quote(lx);
         } else if (c == '\\') {
+            if (lx->text[lx->pos + 1] != '\n') lx->word_quoted = 1;
             st = read_backslash(lx);
         } else {
             add_char(lx, c);
@@ -271,5 +277,5 @@ static lex_status read_word(lexer *lx) {
         return st;
     }
     // даже если слово состояло из пустых кавычек "", word_len == 0 и создаётся пустой аргумент
-    return add_token(lx, TOK_WORD, lx->word, lx->word_len);
+    return add_token(lx, TOK_WORD, lx->word, lx->word_len, lx->word_quoted);
 }
